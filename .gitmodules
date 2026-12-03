@@ -1,0 +1,6 @@
+[submodule "psprecomp"]
+	path = psprecomp
+	url = https://github.com/zmbkilla/psprecomp
+[submodule "psp2i_atrac"]
+	path = psp2i_atrac
+	url = https://github.com/zmbkilla/psp2i_atrac
