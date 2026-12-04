@@ -39,6 +39,7 @@ Current capabilities include:
 * mod options
 * Password for Adhoc rooms
 * Joining Adhoc rooms mid session
+* plugin system using web assembly
 
 > This project is actively being developed. Capabilities and compatibility may change as development progresses.
 
