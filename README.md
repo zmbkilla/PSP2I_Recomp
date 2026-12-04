@@ -109,7 +109,7 @@ The resulting executable is:
 port/build/Release/psp2i.exe
 ```
 
-The build puts `SDL3.dll`, `psp2i_atrac.dll` (the music decoder) and a `licenses/` folder next to the executable; ship them together. No FFmpeg DLLs are needed any more. Cisco's OpenH264 (movies) is not part of the build: the game downloads it from Cisco on first start, and it must not be bundled into archives you share.
+The build puts `SDL3.dll`, `psp2i_atrac.dll` (the music decoder) and a `licenses/` folder next to the executable; place them next to executable. No FFmpeg DLLs are needed any more. Cisco's OpenH264 (movies) is not part of the build: the game downloads it from Cisco on first start, and it must not be bundled into archives you share.
 
 ### Optional Checks
 
