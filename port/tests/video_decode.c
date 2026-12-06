@@ -1,5 +1,4 @@
-/* Standalone codec probe: Annex-B H.264 in, packed YUV420P out.
- * Does not require game code. Compare output with ffmpeg's rawvideo output. */
+
 #include "h264_libav.h"
 #include <psprecomp/hle.h>
 #include <libavcodec/avcodec.h>

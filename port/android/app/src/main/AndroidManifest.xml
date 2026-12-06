@@ -7,10 +7,7 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
-    <!-- the game's own network code (ad hoc, HTTP) -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- the data folder PSP2i/ in the shared storage (PSP2iActivity.dataFolder): the
-         player's settings, saves and log where a file manager can open them -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />

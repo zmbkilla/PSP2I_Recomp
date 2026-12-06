@@ -1,35 +1,4 @@
-/* Audio out through SDL3, and optional recording to a WAV file.
- *
- * The runtime hands every buffer a game outputs through sceAudio to a sink
- * (psp_audio_set_sink) as stereo s16 at 44.1 kHz with the channel volume
- * applied. Here each PSP channel gets its own SDL audio stream on the default
- * playback device (SDL mixes the streams). The emulator already paces the
- * game's audio thread to real time, so the queues stay short; a queue that
- * grows past AUDIO_MAX_QUEUE (a stall, a debugger) is cleared rather than
- * letting latency build up.
- *
- * SDL3.dll is loaded at run time, as for input (input_sdl.c), and only these
- * SDL3 functions are used: SDL_InitSubSystem, SDL_QuitSubSystem,
- * SDL_OpenAudioDeviceStream, SDL_ResumeAudioStreamDevice,
- * SDL_PutAudioStreamData, SDL_GetAudioStreamQueued, SDL_ClearAudioStream,
- * SDL_DestroyAudioStream, SDL_GetError. The one structure passed is
- * SDL_AudioSpec { SDL_AudioFormat format; int channels; int freq; }.
- *
- * PSP2I_AUDIO_DUMP=file.wav also records the mixed output (headless too),
- * which is how decoding can be checked without listening.
- *
- * Volume: what reaches the device is scaled by the master volume (menu MASTER
- * VOLUME); the gain moves smoothly, sample by sample, so changes never click.
- * Music and sound-effect volumes are applied where those are produced
- * (atrac_at3.c, the runtime's psp_sas_set_gain).
- *
- * Attenuation (menu ATTENUATION): while another program is playing sound
- * (duck_win.c; the game's own sound never counts) each kind of sound drops by
- * its own amount -- sound effects the most, spoken voice less, music a little
- * -- and comes back HOLD_MS after the other program stops. The drop is applied
- * where each kind is produced (the runtime's psp_sas_set_duck for effects and
- * voice, atrac_at3_set_duck for music), which also moves it smoothly. The
- * sink checks the state on every buffer the game outputs. */
+
 
 #include "audio_sdl.h"
 #include "atrac_at3.h"
@@ -44,23 +13,20 @@
 
 #define AUDIO_RATE      44100
 #define AUDIO_CHANNELS  8
-#define AUDIO_MAX_QUEUE (AUDIO_RATE / 5 * 4)       /* 200 ms of stereo s16, in bytes */
+#define AUDIO_MAX_QUEUE (AUDIO_RATE / 5 * 4)
 
 static FILE    *g_wav;
 static uint32_t g_wav_bytes;
 
-/* ---- volume and attenuation ---------------------------------------------------- */
-
 #define HOLD_MS 500
-static float g_master = 1.0f;          /* menu MASTER VOLUME */
-static float g_gain = 1.0f;            /* the gain applied now, moving toward the target */
+static float g_master = 1.0f;
+static float g_gain = 1.0f;
 
 void audio_set_master(float v) { g_master = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 
-/* The gain each kind drops to while other audio plays: effects, voice, music. */
 static volatile int g_att_on;
 static float g_att[3] = { 1.0f, 1.0f, 1.0f };
-static int   g_ducked = -1;            /* the state last handed to the producers */
+static int   g_ducked = -1;
 
 static float db_gain(int db) { return db >= 0 ? 1.0f : powf(10.0f, (float)db / 20.0f); }
 
@@ -69,11 +35,10 @@ void audio_set_attenuation(int on, int effects_db, int voice_db, int music_db) {
     g_att[1] = db_gain(voice_db);
     g_att[2] = db_gain(music_db);
     g_att_on = on;
-    g_ducked = -1;                     /* hand the new amounts over on the next buffer */
+    g_ducked = -1;
     if (on) duck_start(); else duck_stop();
 }
 
-/* On every buffer: ducked or not, told to where each kind is produced when it changes. */
 static void duck_update(void) {
     const int d = g_att_on && duck_others_heard_within(HOLD_MS);
     if (d == g_ducked) return;
@@ -83,8 +48,6 @@ static void duck_update(void) {
     atrac_at3_set_duck(d ? g_att[2] : 1.0f);
 }
 
-/* Scale `frames` stereo frames into `out`, moving the gain toward the target
- * by at most the attack/release step per sample. */
 static void apply_gain(const int16_t *in, int16_t *out, uint32_t frames) {
     const float target = g_master;
     const float down = 1.0f / (0.15f * AUDIO_RATE), up = 1.0f / (0.5f * AUDIO_RATE);
@@ -164,7 +127,7 @@ static void sdl_put(int ch, const int16_t *pcm, uint32_t frames) {
     }
     if (A.GetAudioStreamQueued(g_stream[ch]) > AUDIO_MAX_QUEUE) A.ClearAudioStream(g_stream[ch]);
     if (g_gain == 1.0f && g_master == 1.0f) {
-        A.PutAudioStreamData(g_stream[ch], pcm, (int)(frames * 4));   /* full level: as the game made it */
+        A.PutAudioStreamData(g_stream[ch], pcm, (int)(frames * 4));
         return;
     }
     int16_t tmp[2048 * 2];
@@ -179,8 +142,6 @@ static void sdl_put(int ch, const int16_t *pcm, uint32_t frames) {
 static void sdl_put(int ch, const int16_t *pcm, uint32_t frames) { (void)ch; (void)pcm; (void)frames; }
 #endif
 
-/* ---- WAV recording (all channels summed) --------------------------------------- */
-
 static void wav_header(FILE *f, uint32_t data_bytes) {
     uint8_t h[44];
     const uint32_t rate = AUDIO_RATE, byte_rate = AUDIO_RATE * 4;
@@ -188,8 +149,8 @@ static void wav_header(FILE *f, uint32_t data_bytes) {
     uint32_t v = 36 + data_bytes; memcpy(h + 4, &v, 4);
     memcpy(h + 8, "WAVEfmt ", 8);
     v = 16; memcpy(h + 16, &v, 4);
-    uint16_t s = 1; memcpy(h + 20, &s, 2);            /* PCM */
-    s = 2; memcpy(h + 22, &s, 2);                     /* stereo */
+    uint16_t s = 1; memcpy(h + 20, &s, 2);
+    s = 2; memcpy(h + 22, &s, 2);
     memcpy(h + 24, &rate, 4);
     memcpy(h + 28, &byte_rate, 4);
     s = 4; memcpy(h + 32, &s, 2);
@@ -205,8 +166,7 @@ static void sink(int ch, const int16_t *pcm, uint32_t frames) {
     duck_update();
     sdl_put(ch, pcm, frames);
     if (g_wav) {
-        /* Channels are recorded one after another as they arrive; a game
-         * that mixes into one channel (PSP2i does) records exactly. */
+
         fwrite(pcm, 4, frames, g_wav);
         g_wav_bytes += frames * 4;
     }

@@ -1,36 +1,4 @@
 #!/bin/bash
-# PSP2i recomp setup for macOS (Apple Silicon): builds the Mac version on this
-# Mac from your own disc image, through the repository's build_macos.sh.
-#
-#   1. checks this Mac, takes your ISO and the version to build (--target):
-#        mac       built here (this script)
-#        windows   built on Windows with setup_recomp.bat
-#        android   not available from the setup yet
-#   2. checks the build tools and gets the missing ones (each skipped when present):
-#        Xcode Command Line Tools (Apple's compiler, Git, Python; system-wide, asked first)
-#        Homebrew (system-wide, asked first) and from it cmake, ninja, sdl3, ffmpeg
-#   3. gets or updates the sources (the recomp repository and its submodules)
-#   4. takes PSP_GAME/SYSDIR/EBOOT.BIN out of YOUR ISO (only read, never changed)
-#      and checks it is the release the recomp supports (NPJH50332)
-#   5. runs build_macos.sh (generates the C code and compiles the game)
-#   6. puts the game in <folder>/Game, then offers to delete the build files and
-#      to uninstall the Homebrew packages this setup installed
-#
-#   setup_recomp.sh --iso FILE --target mac [--dest FOLDER] [--repo URL] [--branch NAME]
-#                   [--non-interactive] [--install-clt] [--install-homebrew]
-#                   [--clean-build] [--delete-tools]
-#
-# --non-interactive (for a front end): nothing is asked; --iso and --target must
-# be given; each question takes its switch's answer (absent = no). The Homebrew
-# installer itself still asks for the administrator password on the console.
-#
-# Progress on stdout, one line each (the same format as setup_recomp.ps1):
-#   PSP2I STEP <n>/<total> <id> <text>   (ids: pc, iso, target, folder, tools, sources, recompiler, eboot, build, done)
-#   PSP2I TARGET <windows|mac|android>
-#   PSP2I TOOL <name> <found|installing|installed> <path or package>   (names: clt, brew, cmake, ninja, sdl3, ffmpeg)
-#   PSP2I ASK <id> <question> / PSP2I ANSWER <id> <yes|no>   (ids: install-clt, install-homebrew, clean-build, delete-tools)
-#   PSP2I INFO / WARN / ERROR <text>     ERROR: the setup stopped (exit code 1)
-#   PSP2I DONE <game folder>             (exit code 0)
 
 set -u
 ISO=""; TARGET=""; DEST=""; BRANCH=""
@@ -60,7 +28,6 @@ warn() { emit WARN "$1"; }
 fail() { emit ERROR "$1"; exit 1; }
 step() { echo ""; emit STEP "$1/$TOTAL $2 $3"; }
 tool() { emit TOOL "$1 $2 $3"; }
-# ask <id> <question> <preset 0/1>: the switch's answer with --non-interactive, else asked.
 ask() {
     local yes=0 a
     if [ "$NONINT" = 1 ]; then yes="$3"
@@ -71,14 +38,10 @@ ask() {
 }
 run() { local what="$1"; shift; "$@" || fail "$what failed (exit code $?)."; }
 
-# ---- 1. this Mac ------------------------------------------------------------------
-
 step 1 pc "Checking this Mac"
 [ "$(uname -s)" = "Darwin" ] || fail "this script runs on macOS; on Windows use setup_recomp.bat."
 [ "$(uname -m)" = "arm64" ] || fail "the Mac version is for Apple Silicon (arm64) Macs only."
 say "macOS, Apple Silicon."
-
-# ---- the disc image (required) -----------------------------------------------------
 
 step 2 iso "Your disc image"
 if [ -z "$ISO" ] && [ "$NONINT" = 0 ]; then
@@ -91,8 +54,6 @@ fi
 case "$ISO" in *.iso|*.ISO) ;; *) fail "only .iso disc images are supported (got '$ISO')." ;; esac
 ISO="$(cd "$(dirname "$ISO")" && pwd)/$(basename "$ISO")"
 say "Disc image: $ISO"
-
-# ---- the version to build -----------------------------------------------------------
 
 step 3 target "Which version to build"
 if [ -z "$TARGET" ] && [ "$NONINT" = 0 ]; then
@@ -109,8 +70,6 @@ emit TARGET "$TARGET"
 [ "$TARGET" = windows ] && fail "the Windows version is built on Windows: run setup\\setup_recomp.bat there."
 [ "$TARGET" = android ] && fail "the Android version is not available from the setup yet."
 
-# ---- where to put it ----------------------------------------------------------------
-
 step 4 folder "Where to set it up"
 if [ -z "$DEST" ]; then
     DEST="$PWD/PSP2I_Recomp"
@@ -121,8 +80,6 @@ DEST="$(cd "$DEST" && pwd)"
 SRC="$DEST/source"; WORK="$DEST/work"; GAME="$DEST/Game"; LIST="$DEST/work/brew-installed.txt"
 mkdir -p "$WORK"
 say "Folder: $DEST"
-
-# ---- 2. build tools -------------------------------------------------------------------
 
 step 5 tools "Checking the build tools"
 if xcode-select -p >/dev/null 2>&1; then tool clt found "$(xcode-select -p)"
@@ -170,8 +127,6 @@ for p in cmake ninja sdl3 ffmpeg; do
     fi
 done
 
-# ---- 3. the sources -------------------------------------------------------------------
-
 step 6 sources "Getting the sources"
 if [ -d "$SRC/.git" ]; then
     say "Already there: updating."
@@ -181,8 +136,6 @@ else
     else run "Cloning $REPO" git clone --depth 1 "$REPO" "$SRC"; fi
 fi
 [ -f "$SRC/build_macos.sh" ] || fail "the sources have no build_macos.sh."
-
-# ---- 4. the recompiler and the EBOOT --------------------------------------------------
 
 step 7 recompiler "Building the recompiler"
 run "Getting the submodules" git -C "$SRC" submodule update --init --recursive
@@ -196,8 +149,6 @@ rm -f "$WORK"/*SYSDIR_EBOOT.BIN
 run "Reading the ISO" "$RECOMP" extract "$ISO" PSP_GAME/SYSDIR/EBOOT.BIN "$WORK"
 EBOOT=$(ls "$WORK"/*SYSDIR_EBOOT.BIN 2>/dev/null | head -n 1)
 [ -n "$EBOOT" ] || fail "the ISO has no PSP_GAME/SYSDIR/EBOOT.BIN. Is it a PSP game disc?"
-# The same check the game makes at start (port/host/prod.c): a plain ELF whose
-# code region hashes (FNV-1a 64) to the NPJH50332 code this source was made for.
 WHY=$(python3 - "$EBOOT" <<'PY'
 import struct, sys
 b = open(sys.argv[1], 'rb').read()
@@ -223,8 +174,6 @@ PY
 say "EBOOT OK: Phantasy Star Portable 2 Infinity (NPJH50332)."
 cp "$EBOOT" "$SRC/EBOOT.BIN"      # where build_macos.sh reads it (git-ignored)
 
-# ---- 5. build ---------------------------------------------------------------------------
-
 step 9 build "Generating and compiling the game with build_macos.sh (this takes a while)"
 (cd "$SRC" && /bin/zsh ./build_macos.sh) || fail "build_macos.sh failed."
 [ -x "$SRC/port/build-macos/psp2i" ] || fail "the build finished but port/build-macos/psp2i is missing."
@@ -236,7 +185,6 @@ cp "$SRC/LICENSE" "$GAME/licenses/PSP2I_Recomp-LICENSE.txt" 2>/dev/null || true
 cp "$SRC/psprecomp/LICENSE" "$GAME/licenses/psprecomp-LICENSE.txt" 2>/dev/null || true
 cp "$SRC/psprecomp/THIRD_PARTY.md" "$GAME/licenses/psprecomp-THIRD_PARTY.md" 2>/dev/null || true
 cat > "$GAME/Launch-PSP2i.command" <<'SH'
-#!/bin/zsh
 set -e
 cd "${0:A:h}"
 export PSP2I_DATA="$PWD"
@@ -244,8 +192,6 @@ exec ./psp2i
 SH
 chmod +x "$GAME/Launch-PSP2i.command"
 [ -f "$GAME/psp2i.ini" ] || printf 'iso=game.iso\nfps=30\ntouch=off\n' > "$GAME/psp2i.ini"
-
-# ---- 6. done; optional clean-up ---------------------------------------------------------
 
 step 10 done "Done"
 say "The game is in: $GAME"

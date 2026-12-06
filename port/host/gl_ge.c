@@ -1,32 +1,4 @@
-/* OpenGL 3.3 core backend for the GE -- the portable counterpart of d3d11.c.
- *
- * Same design, same invariants, same names: the runtime (psprecomp/src/hle/
- * gpu.c) does the vertex work and hands each draw over as a screen-space
- * triangle list plus decoded state -- or, for 3D triangles, hands over the
- * game's vertex bytes for TLVS_SRC to transform and light (gl_draw_tl);
- * this file rasterizes it on the GPU and
- * keeps emulated VRAM coherent with the render targets it holds (see the long
- * comments in d3d11.c, which apply here unchanged):
- *
- *   - each colour buffer the game draws into is a GL texture + framebuffer,
- *     keyed by (VRAM offset, stride, format), seeded from VRAM;
- *   - dirty rows are read back only when something is about to read VRAM, and
- *     a CPU access to VRAM reaches gl_cpu_access through psp_mem_set_vram_hook;
- *   - overlapping targets hand their newer rows to each other on the GPU
- *     (rt_xfer) instead of round-tripping through VRAM;
- *   - the displayed frame is copied asynchronously (pixel buffer + fence), so
- *     presenting never waits for the GPU.
- *
- * Rows: GL's images start at the bottom, so the convention here is that
- * texture row y IS PSP row y (row 0 first in memory, at window y = 0). The
- * vertex shader maps PSP y straight to NDC without the flip D3D needs, and
- * scissor, viewport, uploads and readbacks all use PSP rows unchanged.
- *
- * Nothing here is platform-specific: the platform makes a 3.3 core context
- * current and loads the entry points (gl_load), then calls gl_ge_init. Built
- * with PSP2I_GLES it runs on OpenGL ES 3.0 (Android) instead: the shaders get
- * a GLSL ES header, and there is no depth clamp (depth is clamped in the
- * vertex shader anyway) and no BGRA upload (the frame texture swizzles). */
+
 
 #include "gl_load.h"
 #include "gl_ge.h"
@@ -41,18 +13,9 @@
 #include <psprecomp/mem.h>
 #include <psprecomp/render.h>
 
-/* ---- GL state cache ---------------------------------------------------------------------
- * Every draw sets its whole state -- target, viewport, scissor, blending,
- * depth, program, uniforms, texture, sampler -- about 20 calls, ~450 draws a
- * frame. Most of them repeat what the previous draw set, and each still
- * costs the driver (at 120 fps the driver's thread fell behind: the swap
- * waited ~4.5 ms a frame for it). So the state-setting calls of this file go
- * through this cache and reach GL only when they change something. The
- * cache is this file's view of the context: code elsewhere that sets state
- * on it calls gl_ge_state_reset afterwards. */
 static struct {
     int valid;
-    int en_scissor, en_blend, en_depth, en_cull;         /* -1 unknown */
+    int en_scissor, en_blend, en_depth, en_cull;
     GLint vp[4], sc[4];
     GLboolean cmask[4];
     int dmask;
@@ -69,7 +32,7 @@ void gl_ge_state_reset(void) { memset(&S, 0, sizeof S); }
 void gl_ge_state_counts(uint64_t *made, uint64_t *skipped) { *made = n_gl_calls; *skipped = n_gl_skipped; }
 static void sc_valid(void) {
     if (S.valid) return;
-    memset(&S, 0xFF, sizeof S);                           /* every cached value unknown */
+    memset(&S, 0xFF, sizeof S);
     S.valid = 1;
 }
 #define SC_SAME(cond) do { sc_valid(); if (cond) { n_gl_skipped++; return; } n_gl_calls++; } while (0)
@@ -134,12 +97,10 @@ static void sc_blend_color(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
 static void sc_front_face(GLenum m) { SC_SAME(S.front == m); S.front = m; p_glFrontFace(m); }
 static void sc_cull_face(GLenum m) { SC_SAME(S.cullf == m); S.cullf = m; p_glCullFace(m); }
 
-/* Uniforms, per program and location (the small locations of the draw
- * programs; others go straight through). */
 #define SC_PROGS 16
 #define SC_LOCS  64
 static GLuint g_sc_prog_id[SC_PROGS];
-static uint32_t g_sc_uni[SC_PROGS][SC_LOCS][5];           /* 4 words + 1 = set */
+static uint32_t g_sc_uni[SC_PROGS][SC_LOCS][5];
 static int sc_prog_slot(GLuint prog) {
     for (int i = 0; i < SC_PROGS; i++) if (g_sc_prog_id[i] == prog) return i;
     for (int i = 0; i < SC_PROGS; i++)
@@ -189,7 +150,7 @@ static void sc_bind_vertex_array(GLuint v) { SC_SAME(S.vao == v); S.vao = v; p_g
 static void sc_bind_buffer(GLenum target, GLuint b) {
     sc_valid();
     GLuint *c = target == GL_ARRAY_BUFFER ? &S.abuf : target == GL_TEXTURE_BUFFER ? &S.tbuf
-              : target == GL_PIXEL_PACK_BUFFER ? &S.pbuf : NULL;   /* the element buffer is the VAO's */
+              : target == GL_PIXEL_PACK_BUFFER ? &S.pbuf : NULL;
     if (c && *c == b) { n_gl_skipped++; return; }
     n_gl_calls++;
     if (c) *c = b;
@@ -213,7 +174,6 @@ static void sc_bind_sampler(GLuint unit, GLuint s) {
     p_glBindSampler(unit, s);
 }
 
-/* Deleting a bound object unbinds it: forget those bindings. */
 static void sc_forget(GLuint *slot, GLuint name) { if (*slot == name) *slot = (GLuint)-1; }
 static void sc_delete_textures(GLsizei n, const GLuint *t) {
     for (GLsizei i = 0; i < n; i++) for (int u = 0; u < 4; u++) { sc_forget(&S.tex2d[u], t[i]); sc_forget(&S.texbuf[u], t[i]); }
@@ -281,21 +241,21 @@ static void sc_delete_buffers(GLsizei n, const GLuint *b) {
 #define MAX_RT    32
 #define MAX_DEPTH 8
 #define MAX_TEX   512
-#define VB_VERTS  (400u * 1024u)                 /* ring of psp_gpu_vertex (16 MB) */
+#define VB_VERTS  (400u * 1024u)
 
 static int    g_ok;
 static GLuint g_prog, g_xprog, g_vao, g_xvao, g_vb;
 static GLint  u_xdst, u_xsrc, u_xrng, u_xtex, u_xsc;
 static GLuint g_samp[8];
-static uint32_t g_vb_pos;                        /* in vertices */
+static uint32_t g_vb_pos;
 
-#define IP_K 3                                   /* blended pictures per game frame at most (interpolation, below) */
+#define IP_K 3
 
 typedef struct {
     int used;
     uint32_t off, stride, w, h;
     int fmt;
-    GLuint tex, fbo, depth_rb;                   /* depth_rb: the depth buffer attached now */
+    GLuint tex, fbo, depth_rb;
     int dirty;
     uint32_t dy0, dy1;
     uint64_t drow[8];
@@ -303,37 +263,25 @@ typedef struct {
     uint64_t synced_hash;
     uint64_t check_frame;
     uint64_t last_use;
-    uint64_t wstamp;                             /* changes whenever its pixels may change (gl_ge_present) */
-    uint32_t sw, sh;                             /* its texture's size: w x h at the render scale */
-    GLuint tex2[IP_K], fbo2[IP_K], depth_rb2[IP_K];   /* its twins (interpolation, below): the same frame, blended */
+    uint64_t wstamp;
+    uint32_t sw, sh;
+    GLuint tex2[IP_K], fbo2[IP_K], depth_rb2[IP_K];
 } rt_entry;
 
 typedef struct {
     int used, cleared, cleared2[IP_K];
     uint32_t off, w, h;
-    GLuint rb, rb2[IP_K];                        /* rb2: the twin targets' depth buffers */
+    GLuint rb, rb2[IP_K];
     uint64_t last_use;
 } depth_entry;
 
-/* ---- interpolation (menu 60 / 120 FPS: the game at 30, blended frames between) -------------
- * Every target has g_ip twins of the same size (1 at 60 FPS, 3 at 120).
- * Everything that changes a target changes its twins the same way -- uploads
- * from VRAM, clears, draws, copies between targets -- except that a
- * transformed draw (draw_tl) is drawn into twin k with its matrices moved
- * from the same draw's in the previous frame towards this frame's by g_ipf[k]
- * (1/2; or 1/4, 1/2, 3/4). The twins of the displayed target are the pictures
- * between the previous game frame and this one: main.c shows them in order,
- * then the frame itself. Twins are never read back into VRAM: emulated VRAM
- * and the game see only the real targets. A draw is the same draw in the
- * previous frame when its vertex bytes, vertex type and count, texture and
- * target are the same, counted in order among such draws. */
-static int g_ip;                                 /* twins per target: 0 off, 1 or 3 (gl_ge_set_interp) */
-static float g_ipf[IP_K];                        /* twin k's place between the frames (0 the one before, 1 this one) */
-static int g_pass;                               /* 0 real targets, 1 the twins */
-static int g_tw;                                 /* the twin being drawn (g_pass 1) */
-static GLuint g_view2[IP_K];                     /* texture_view's answer for each twin */
-static int g_show2;                              /* the next direct show: 0 the frame, 1..g_ip that twin */
-static void twin_flush(void);                    /* the queued twin draws (below) */
+static int g_ip;
+static float g_ipf[IP_K];
+static int g_pass;
+static int g_tw;
+static GLuint g_view2[IP_K];
+static int g_show2;
+static void twin_flush(void);
 
 typedef struct {
     int used;
@@ -345,21 +293,14 @@ typedef struct {
 static rt_entry    g_rt[MAX_RT];
 static depth_entry g_depth[MAX_DEPTH];
 static tex_entry   g_tex[MAX_TEX];
-static GLuint g_scratch, g_scratch_fbo;          /* copy of a target sampled while drawn to */
+static GLuint g_scratch, g_scratch_fbo;
 static uint32_t g_scratch_w, g_scratch_h;
 static uint64_t g_use;
 
 static uint64_t n_draws, n_tris, n_uploads, n_readbacks, n_tex_decodes, n_rt_tex, n_approx;
 
-/* ---- render scale ---------------------------------------------------------------------------
- * Every target (and its depth buffer) is drawn g_rs times the PSP's size: the
- * vertex stage maps PSP pixels to the target as before, and the viewport and
- * scissor are scaled. VRAM keeps the PSP's pixels: a readback first copies the
- * target down to its PSP size (g_res), an upload goes up from it, and the
- * byte transfers between targets work in PSP pixels. The window shows the
- * scaled display target (gl_ge_show_scaled). 1 = as before. */
 static float g_rs = 1.0f;
-static GLuint g_res_tex, g_res_fbo;               /* a target at its PSP size, for readbacks and uploads */
+static GLuint g_res_tex, g_res_fbo;
 static uint32_t g_res_w, g_res_h;
 
 static int rs_px(uint32_t v) { return (int)((float)v * g_rs + 0.5f); }
@@ -370,8 +311,6 @@ static void rs_down(const rt_entry *t, uint32_t y0, uint32_t y1);
 void gl_ge_set_render_rows(int rows) {
     g_rs = rows > 272 ? (float)rows / 272.0f : 1.0f;
 }
-
-/* ---- helpers (as d3d11.c) ----------------------------------------------------------- */
 
 static uint8_t *vram(void) { return psp_mem.vram; }
 static uint64_t frame_no(void) { return psp_display_flips(); }
@@ -415,8 +354,6 @@ static int bpp_of(int fmt) { return fmt == 3 ? 4 : 2; }
 static int overlaps(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) { return a0 < b1 && b0 < a1; }
 static uint32_t rt_end(const rt_entry *t) { return t->off + t->rows * t->stride * (uint32_t)bpp_of(t->fmt); }
 
-/* ---- coherence on CPU access (as d3d11.c) ------------------------------------------- */
-
 #define PG_SHIFT 12
 #define NPG (VRAM_SIZE >> PG_SHIFT)
 static uint8_t g_pg_dirty[NPG], g_pg_armed[NPG];
@@ -440,7 +377,7 @@ static void rows_bounds(rt_entry *t) {
 static void rows_mark(rt_entry *t, uint32_t y0, uint32_t y1) {
     if (y1 > 512) y1 = 512;
     if (y0 >= y1) return;
-    int all = t->dirty && y0 >= t->dy0 && y1 <= t->dy1;   /* already marked? (draw_tl marks the scissor every draw) */
+    int all = t->dirty && y0 >= t->dy0 && y1 <= t->dy1;
     for (uint32_t y = y0; all && y < y1; y++) all = (t->drow[y >> 6] >> (y & 63)) & 1;
     if (all) return;
     for (uint32_t y = y0; y < y1; y++) t->drow[y >> 6] |= 1ull << (y & 63);
@@ -456,8 +393,6 @@ static void rows_clear(rt_entry *t, uint32_t y0, uint32_t y1) {
     rows_bounds(t);
 }
 
-/* ---- shaders (the HLSL of d3d11.c in GLSL; the y axis is not flipped) ---------------- */
-
 static const char *VS_SRC =
 GLSL_HEADER
 "uniform vec4 vp;\n"
@@ -468,7 +403,7 @@ GLSL_HEADER
 "  float nx = a_p.x / vp.x * 2.0 - 1.0;\n"
 "  float ny = a_p.y / vp.y * 2.0 - 1.0;\n"
 "  float nz = clamp(a_p.z / 65535.0, 0.0, 1.0);\n"
-"  gl_Position = vec4(nx * w, ny * w, (nz * 2.0 - 1.0) * w, w);\n"     /* window depth = nz */
+"  gl_Position = vec4(nx * w, ny * w, (nz * 2.0 - 1.0) * w, w);\n"
 "  v_uv = a_uv * vp.zw; v_c = a_c / 255.0; v_f = a_f;\n"
 "}\n";
 
@@ -492,7 +427,7 @@ GLSL_HEADER
 "    if (tf.w != 0u) rgb *= 2.0;\n"
 "    c = vec4(clamp(rgb, 0.0, 1.0), a);\n"
 "  }\n"
-"  if (misc.y != 0u) c.rgb = mix(fogc.rgb, c.rgb, clamp(v_f, 0.0, 1.0));\n"   /* fog: gpu.c fog_out */
+"  if (misc.y != 0u) c.rgb = mix(fogc.rgb, c.rgb, clamp(v_f, 0.0, 1.0));\n"
 "  if (at.x != 0u) {\n"
 "    uint ai = uint(round(c.a * 255.0)) & at.w; uint r = at.z & at.w; bool ok;\n"
 "    uint fn = at.y;\n"
@@ -505,14 +440,6 @@ GLSL_HEADER
 "  o_c = c;\n"
 "}\n";
 
-/* The vertex work of gpu.c's psp_gpu_prim for a transformed triangle draw
- * (render.h psp_gpu_tl): the game's vertex bytes are a buffer texture of
- * 32-bit words (VB); each vertex is decoded by its vertex type (LI[0].z),
- * skinned, transformed, lit (ge_vertex.c psp_ge_light) and given its texture
- * coordinates, then taken through the projection and viewport onto the
- * target: the numbers the CPU path hands gl_draw, as clip-space positions,
- * so GL clips them and interpolates with perspective. Depth is clamped per
- * pixel (GL_DEPTH_CLAMP). */
 static const char *TLVS_SRC =
 GLSL_HEADER
 "uniform vec4 U[82]; uniform ivec4 LI[4]; uniform vec4 vp;\n"
@@ -626,10 +553,9 @@ GLSL_HEADER
 "  vec2 s2 = 2.0 / vp.xy;\n"
 "  gl_Position = vec4(cl.x * U[37].x * s2.x + cl.w * (U[38].x * s2.x - 1.0), cl.y * U[37].y * s2.y + cl.w * (U[38].y * s2.y - 1.0), (cl.z * U[37].z + cl.w * U[38].z) * (2.0 / 65535.0) - cl.w, cl.w);\n"
 "  v_uv = t * vp.zw; v_c = col / 255.0;\n"
-"  v_f = clamp((U[81].x + q.z) * U[81].y, 0.0, 1.0);\n"   /* fog: gpu.c vertex_fog (q.z is the view-space z) */
+"  v_f = clamp((U[81].x + q.z) * U[81].y, 0.0, 1.0);\n"
 "}\n";
 
-/* One target's bytes as another target's pixels (d3d11.c XFER_SRC). */
 static const char *XVS_SRC =
 GLSL_HEADER
 "void main() {\n"
@@ -639,8 +565,8 @@ GLSL_HEADER
 
 static const char *XFS_SRC =
 GLSL_HEADER
-"uniform uvec4 dst; uniform uvec4 src; uniform uvec4 rng;\n"   /* off, stride, fmt, bpp; ...; lo, hi */
-"uniform vec4 sc;\n"                                          /* sc.x: the render scale (PSP pixel = target pixel / sc.x) */
+"uniform uvec4 dst; uniform uvec4 src; uniform uvec4 rng;\n"
+"uniform vec4 sc;\n"
 "uniform sampler2D Y;\n"
 "out vec4 o_c;\n"
 "uint ld(uint i) {\n"
@@ -679,8 +605,6 @@ GLSL_HEADER
 "  o_c = bytes4(expand16(dst.z, p));\n"
 "}\n";
 
-/* ---- render targets ------------------------------------------------------------------ */
-
 static void twin_free(rt_entry *t) {
     twin_flush();
     for (int k = 0; k < IP_K; k++) {
@@ -698,13 +622,11 @@ static void rt_free(rt_entry *t) {
     memset(t, 0, sizeof *t);
 }
 
-/* Readbacks by cause (gl_ge_report), as d3d11.c. */
 static uint64_t n_rb_reason[7];
 static int g_rb_reason;
 static void rt_readback_inner(rt_entry *t);
 static int trace_on(void);
-/* The host's work for a traced frame: into the F12 dump beside the game's
- * draws, or to stderr for PSP2I_DRAW_TRACE. NULL when nothing is traced. */
+
 static FILE *trace_out(void) {
     FILE *f = psp_gpu_dump_out();
     return f ? f : trace_on() ? stderr : NULL;
@@ -721,7 +643,7 @@ static void rt_readback(rt_entry *t) {
                 RB_CAUSE[g_rb_reason > 6 ? 0 : g_rb_reason], (unsigned long long)(psp_wall_us() - t0));
 }
 
-static uint32_t *g_rb_buf;                       /* rows read back from a target */
+static uint32_t *g_rb_buf;
 static size_t g_rb_cap;
 
 static const uint32_t *read_rows(const rt_entry *t, uint32_t y0, uint32_t y1) {
@@ -790,7 +712,7 @@ static void rt_upload(rt_entry *t) {
             px[y * t->stride + x] = c;
         }
     }
-    if (g_rs != 1.0f && res_ready(t->w, t->h)) {           /* at the PSP size, then scaled up */
+    if (g_rs != 1.0f && res_ready(t->w, t->h)) {
         glBindTexture(GL_TEXTURE_2D, g_res_tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)t->stride, (GLsizei)t->rows, GL_RGBA, GL_UNSIGNED_BYTE, px);
         glDisable(GL_SCISSOR_TEST);
@@ -803,7 +725,7 @@ static void rt_upload(rt_entry *t) {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)t->stride, (GLsizei)t->rows, GL_RGBA, GL_UNSIGNED_BYTE, px);
     }
     free(px);
-    if (g_ip) twin_sync(t);                                  /* the twin gets VRAM's pixels too */
+    if (g_ip) twin_sync(t);
     uint32_t bytes = t->rows * t->stride * (uint32_t)bpp;
     if (t->off + bytes > VRAM_SIZE) bytes = VRAM_SIZE - t->off;
     t->synced_hash = hash_bytes(v + t->off, bytes);
@@ -835,7 +757,6 @@ static GLuint new_fbo(GLuint tex) {
     return fbo;
 }
 
-/* t's twins, made on first use as copies of t. 0 if they cannot be made. */
 static uint64_t n_twin_new, n_twin_sync;
 static int twin_ready(const rt_entry *t) {
     for (int k = 0; k < g_ip; k++) if (!t->fbo2[k]) return 0;
@@ -843,7 +764,7 @@ static int twin_ready(const rt_entry *t) {
 }
 static void twin_copy(rt_entry *t, int k) {
     twin_flush();
-    glDisable(GL_SCISSOR_TEST);                           /* blits obey the scissor */
+    glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo2[k]);
     glBlitFramebuffer(0, 0, (GLint)t->sw, (GLint)t->sh, 0, 0, (GLint)t->sw, (GLint)t->sh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -863,13 +784,11 @@ static int twin_get(rt_entry *t) {
     return 1;
 }
 
-/* The twins as t is now (its whole texture). */
 static void twin_sync(rt_entry *t) {
-    if (!twin_ready(t)) { twin_get(t); return; }         /* (twin_get copies) */
+    if (!twin_ready(t)) { twin_get(t); return; }
     for (int k = 0; k < g_ip; k++) twin_copy(t, k);
 }
 
-/* The PSP-size copy buffer, at least w x h. */
 static int res_ready(uint32_t w, uint32_t h) {
     if (g_res_fbo && g_res_w >= w && g_res_h >= h) return 1;
     if (g_res_fbo) glDeleteFramebuffers(1, &g_res_fbo);
@@ -880,9 +799,8 @@ static int res_ready(uint32_t w, uint32_t h) {
     return g_res_fbo != 0;
 }
 
-/* Rows y0..y1 of t, scaled down into the copy buffer at their PSP size. */
 static void rs_down(const rt_entry *t, uint32_t y0, uint32_t y1) {
-    glDisable(GL_SCISSOR_TEST);                           /* blits obey the scissor */
+    glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_res_fbo);
     glBlitFramebuffer(0, rs_px(y0), (GLint)t->sw, rs_px(y1), 0, (GLint)y0, (GLint)t->w, (GLint)y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -939,8 +857,6 @@ static void rt_check(rt_entry *t) {
     pages_set(g_pg_armed, t->off, t->off + bytes);
 }
 
-/* ---- depth buffers ---------------------------------------------------------------------- */
-
 static depth_entry *depth_get(uint32_t off, uint32_t w, uint32_t h) {
     depth_entry *d = NULL;
     for (int i = 0; i < MAX_DEPTH; i++)
@@ -967,10 +883,8 @@ static depth_entry *depth_get(uint32_t off, uint32_t w, uint32_t h) {
     return d;
 }
 
-/* Bind t's framebuffer with depth buffer d (or none), clearing a new one to 0
- * as d3d11.c does when it creates it. */
 static void bind_target(rt_entry *t, depth_entry *d) {
-    if (g_pass) {                                         /* twin g_tw, with that twin's depth buffer */
+    if (g_pass) {
         const int k = g_tw;
         if (!twin_get(t)) return;
         glBindFramebuffer(GL_FRAMEBUFFER, t->fbo2[k]);
@@ -1009,12 +923,6 @@ static void bind_target(rt_entry *t, depth_entry *d) {
     }
 }
 
-/* ---- textures ----------------------------------------------------------------------------- */
-
-/* key -> slot index, so a lookup costs the same with 5 or 512 textures
- * cached (the linear scan grew with play time as the cache filled). Open
- * addressing; slots hold index + 1, 0 = empty; rebuilt when an entry is
- * replaced (a miss with the cache full). */
 #define TEX_INDEX 2048
 static uint16_t g_tex_index[TEX_INDEX];
 
@@ -1039,10 +947,6 @@ static tex_entry *tex_find(uint64_t key) {
     return NULL;
 }
 
-/* Texture replacement (gl_ge_set_texture_source): the host's RGBA for a
- * texture's pixel address, at any size -- uploaded once per image and used in
- * place of the GE texture. UVs are in the GE texture's texels (texture_view
- * scales by its size), so a bigger image maps the same. */
 static const uint8_t *(*g_tex_source)(uint32_t addr, int *w, int *h);
 static unsigned (*g_tex_source_gen)(void);
 void gl_ge_set_texture_source(const uint8_t *(*fn)(uint32_t addr, int *w, int *h), unsigned (*gen)(void)) {
@@ -1059,7 +963,7 @@ static tex_entry *tex_replacement(const psp_gpu_state *st) {
     const uint8_t *img = g_tex_source(st->tex_addr, &w, &h);
     if (!img || w <= 0 || h <= 0) return NULL;
     const unsigned gen = g_tex_source_gen ? g_tex_source_gen() : 0;
-    if (gen != g_rep_seen_gen) {                         /* images replaced or moved: upload again */
+    if (gen != g_rep_seen_gen) {
         twin_flush();
         for (int i = 0; i < REP_CACHE; i++) { if (g_rep_tex[i].tex) glDeleteTextures(1, &g_rep_tex[i].tex); g_rep_tex[i].tex = 0; g_rep_tex[i].img = NULL; }
         g_rep_seen_gen = gen;
@@ -1105,7 +1009,7 @@ static tex_entry *tex_get(const psp_gpu_state *st) {
     }
     uint32_t *px = (uint32_t *)malloc((size_t)st->tex_w * st->tex_h * 4);
     if (!px) return NULL;
-    twin_flush();                                         /* queued twin draws may sample the old pixels */
+    twin_flush();
     psp_gpu_decode_texture(px);
     glBindTexture(GL_TEXTURE_2D, e->tex);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)st->tex_w, (GLsizei)st->tex_h, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -1119,8 +1023,6 @@ static tex_entry *tex_get(const psp_gpu_state *st) {
     return e;
 }
 
-/* ---- blend / depth / sampler state -------------------------------------------------------- */
-
 static GLenum map_factor(int f, int is_src, uint32_t fix, uint32_t *blend_factor, int *approx) {
     switch (f) {
     case 0:  return is_src ? GL_DST_COLOR : GL_SRC_COLOR;
@@ -1129,7 +1031,7 @@ static GLenum map_factor(int f, int is_src, uint32_t fix, uint32_t *blend_factor
     case 3:  return GL_ONE_MINUS_SRC_ALPHA;
     case 4:  return GL_DST_ALPHA;
     case 5:  return GL_ONE_MINUS_DST_ALPHA;
-    case 6:  *approx = 1; return GL_SRC_ALPHA;            /* 2 x src alpha */
+    case 6:  *approx = 1; return GL_SRC_ALPHA;
     case 7:  *approx = 1; return GL_ONE_MINUS_SRC_ALPHA;
     case 8:  *approx = 1; return GL_DST_ALPHA;
     case 9:  *approx = 1; return GL_ONE_MINUS_DST_ALPHA;
@@ -1158,7 +1060,7 @@ static void apply_blend(const psp_gpu_state *st, int *approx) {
         if (st->mask_a != 0xFF) wa = 1;
         if (st->mask_a != 0 && st->mask_a != 0xFF) *approx = 1;
     }
-    if (st->fb_fmt == 0) wa = 0;                          /* 565 has no alpha */
+    if (st->fb_fmt == 0) wa = 0;
     glColorMask(wr, wg, wb, wa);
     uint32_t bf = 0xFFFFFFFFu;
     if (st->blend && !st->clear) {
@@ -1167,7 +1069,7 @@ static void apply_blend(const psp_gpu_state *st, int *approx) {
         static const GLenum OPS[6] = { GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX, GL_MAX };
         if (st->beq >= 5) *approx = 1;
         glEnable(GL_BLEND);
-        glBlendFuncSeparate(s, d, GL_ONE, GL_ZERO);       /* the result keeps the source alpha */
+        glBlendFuncSeparate(s, d, GL_ONE, GL_ZERO);
         glBlendEquationSeparate(OPS[st->beq < 6 ? st->beq : 0], GL_FUNC_ADD);
     } else glDisable(GL_BLEND);
     if (bf == 0xFFFFFFFFu) bf = 0;
@@ -1180,7 +1082,7 @@ static void apply_depth(const psp_gpu_state *st, int have_depth) {
     GLenum fn;
     if (st->clear) { enable = (st->clear_which & 4) != 0; write = 1; fn = GL_ALWAYS; }
     else { enable = st->ztest; write = st->zwrite; fn = F[st->zfunc & 7]; }
-    if (!have_depth) enable = 0;                          /* no depth buffer: D3D11 binds no DSV */
+    if (!have_depth) enable = 0;
     if (enable) { glEnable(GL_DEPTH_TEST); glDepthFunc(fn); glDepthMask(write ? GL_TRUE : GL_FALSE); }
     else { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); }
 }
@@ -1197,14 +1099,10 @@ static GLuint sampler(int linear, int cu, int cv) {
     return g_samp[k];
 }
 
-/* ---- sampling a target ---------------------------------------------------------------------- */
-
 static int rt_resolve_copy(rt_entry *r);
 static int xfer_enabled(void);
-static int g_tex_self;                  /* the last texture_view sampled the target being drawn to */
+static int g_tex_self;
 
-/* A copy of target t to sample while t is being drawn to: rows y0..y1 (PSP
- * rows; the rest of the copy is stale and not sampled). */
 static GLuint scratch_copy(const rt_entry *t, uint32_t y0, uint32_t y1) {
     if (!g_scratch || g_scratch_w != t->sw || g_scratch_h != t->sh) {
         if (g_scratch_fbo) glDeleteFramebuffers(1, &g_scratch_fbo);
@@ -1213,7 +1111,7 @@ static GLuint scratch_copy(const rt_entry *t, uint32_t y0, uint32_t y1) {
         g_scratch_fbo = new_fbo(g_scratch);
         g_scratch_w = t->sw; g_scratch_h = t->sh;
     }
-    glDisable(GL_SCISSOR_TEST);                           /* blits obey the scissor */
+    glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_scratch_fbo);
     if (y1 > t->h) y1 = t->h;
@@ -1222,13 +1120,11 @@ static GLuint scratch_copy(const rt_entry *t, uint32_t y0, uint32_t y1) {
     return g_scratch;
 }
 
-/* Twin k's copy of target t to sample while that twin is drawn to (as
- * scratch_copy). */
 static GLuint g_scratch2[IP_K], g_scratch2_fbo[IP_K];
 static uint32_t g_scratch2_w[IP_K], g_scratch2_h[IP_K];
 static GLuint scratch_copy2(rt_entry *t, int k, uint32_t y0, uint32_t y1) {
     if (!twin_get(t)) return 0;
-    twin_flush();                                         /* the copy must see the queued draws, and g_scratch2 is reused */
+    twin_flush();
     if (!g_scratch2[k] || g_scratch2_w[k] != t->sw || g_scratch2_h[k] != t->sh) {
         if (g_scratch2_fbo[k]) glDeleteFramebuffers(1, &g_scratch2_fbo[k]);
         if (g_scratch2[k]) glDeleteTextures(1, &g_scratch2[k]);
@@ -1245,21 +1141,17 @@ static GLuint scratch_copy2(rt_entry *t, int k, uint32_t y0, uint32_t y1) {
     return g_scratch2[k];
 }
 
-/* What each twin samples where the real draw samples target r (`target` is
- * the one being drawn to: a copy of the twin then). */
 static void view2_target(rt_entry *r, rt_entry *target, uint32_t y0, uint32_t y1) {
     for (int k = 0; k < g_ip; k++)
         g_view2[k] = r != target ? (twin_get(r) ? r->tex2[k] : r->tex) : scratch_copy2(r, k, y0, y1);
 }
 
-/* What a draw samples: a target (its twin into g_view2 for the twins' pass),
- * a copy of the target being drawn to, or a texture from VRAM (the same for both). */
 static GLuint texture_view_real(const psp_gpu_state *st, rt_entry *target, float scale[2]);
 static GLuint texture_view(const psp_gpu_state *st, rt_entry *target, float scale[2]) {
     for (int k = 0; k < IP_K; k++) g_view2[k] = 0;
     const GLuint tex = texture_view_real(st, target, scale);
     if (!g_ip || !tex) return tex;
-    for (int k = 0; k < g_ip; k++) if (!g_view2[k]) g_view2[k] = tex;   /* a plain texture: the twins sample it too */
+    for (int k = 0; k < g_ip; k++) if (!g_view2[k]) g_view2[k] = tex;
     return tex;
 }
 
@@ -1309,8 +1201,6 @@ static int trace_on(void) {
     if (!init) { const char *e = getenv("PSP2I_DRAW_TRACE"); if (e) g_trace_flip = strtoull(e, NULL, 0); init = 1; }
     return frame_no() == g_trace_flip;
 }
-
-/* ---- moving bytes between overlapping targets on the GPU (as d3d11.c) ------------------------- */
 
 static uint64_t n_xfer;
 
@@ -1363,7 +1253,7 @@ static void rt_xfer(rt_entry *t, rt_entry *o, uint32_t a, uint32_t b, int own) {
     glBindSampler(1, 0);
     glBindVertexArray(g_xvao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    if (g_ip && twin_get(t) && twin_get(o)) {             /* the same copy between the twins */
+    if (g_ip && twin_get(t) && twin_get(o)) {
         twin_flush();
         glUseProgram(g_xprog);
         glBindVertexArray(g_xvao);
@@ -1419,27 +1309,21 @@ static int rt_resolve_copy(rt_entry *r) {
     return newer;
 }
 
-/* ---- the draw ------------------------------------------------------------------------------------ */
-
 typedef struct { GLuint prog; GLint vp, env, tf, at, misc, fogc; } draw_prog;
-static draw_prog g_dp, g_tlp;           /* screen-space vertices (VS_SRC); the vertex work on the GPU (TLVS_SRC) */
+static draw_prog g_dp, g_tlp;
 static GLint  u_tl_u, u_tl_li;
-/* The uniforms last sent, in groups that change independently (render.h
- * PSP_TL_U_*): only a changed group is uploaded. At ~450 draws a frame,
- * sending all 82 vec4s each time was the driver's largest cost. */
-static const int TL_GROUPS[][2] = { { 0, 13 }, { 13, 24 }, { 37, 10 }, { 47, 35 } };   /* first, count */
+
+static const int TL_GROUPS[][2] = { { 0, 13 }, { 13, 24 }, { 37, 10 }, { 47, 35 } };
 static GLint u_tl_group[4];
 static float g_tl_sent_u[PSP_TL_NU * 4];
 static GLint g_tl_sent_i[PSP_TL_NI * 4];
 static int g_tl_sent;
 static GLuint g_tlvao, g_tlvb, g_tlib, g_tltex;
-static uint32_t g_tlvb_pos, g_tlib_pos;  /* bytes */
+static uint32_t g_tlvb_pos, g_tlib_pos;
 static uint64_t n_tl_draws;
-static uint32_t g_tlvb_bytes = 16u << 20;   /* ring of game vertex bytes (at most the buffer-texture limit) */
-#define TLIB_BYTES (8u << 20)             /* ring of 32-bit indices */
+static uint32_t g_tlvb_bytes = 16u << 20;
+#define TLIB_BYTES (8u << 20)
 
-/* The target a draw goes to, made current with VRAM and with the targets it
- * overlaps; its depth buffer and texture. NULL: not drawable here. */
 static rt_entry *draw_target(const psp_gpu_state *st, depth_entry **dp, GLuint *texp, float uvs[2]) {
     if (!g_ok || (st->fb_addr & 0x0F000000u) != 0x04000000u || !st->fb_stride) return NULL;
     const uint32_t off = vram_off(st->fb_addr);
@@ -1447,8 +1331,8 @@ static rt_entry *draw_target(const psp_gpu_state *st, depth_entry **dp, GLuint *
     if (rows > 512) rows = 512;
     rt_entry *t = rt_get(off, st->fb_stride, st->fb_fmt, rows);
     if (!t) return NULL;
-    if (g_ip) twin_get(t);                                /* before anything is drawn into it */
-    {   /* overlapping targets: see d3d11.c d3d_draw */
+    if (g_ip) twin_get(t);
+    {
         const uint32_t t0 = t->off, t1 = rt_end(t);
         int flushed = 0;
         for (int i = 0; i < MAX_RT; i++) {
@@ -1493,8 +1377,6 @@ static rt_entry *draw_target(const psp_gpu_state *st, depth_entry **dp, GLuint *
     return t;
 }
 
-/* Target, viewport, scissor, blending, depth, and the program with the
- * fragment stage's state. */
 static void draw_state(const psp_gpu_state *st, rt_entry *t, depth_entry *d, GLuint tex, const draw_prog *p,
                        const float uvs[2]) {
     bind_target(t, d);
@@ -1520,13 +1402,10 @@ static void draw_state(const psp_gpu_state *st, rt_entry *t, depth_entry *d, GLu
                 (float)((st->fog_color >> 16) & 0xFF) / 255.0f, 0.0f);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
-    /* 3D textures always filtered smoothly: the game asks for nearest on some
-     * (glow, effects), which at a raised render scale shows its texels as
-     * blocks; 2D (through mode: UI, text) keeps the game's choice */
+
     glBindSampler(0, tex ? sampler(st->tex_linear || !st->through, st->tex_clamp_u, st->tex_clamp_v) : 0);
 }
 
-/* Rows a draw may have written: the scissor, narrowed to [ymin, ymax]. */
 static void draw_rows(rt_entry *t, const psp_gpu_state *st, float ymin, float ymax) {
     int y0 = (int)ymin - 1, y1 = (int)ymax + 2;
     if (y0 < st->sy0) y0 = st->sy0;
@@ -1534,30 +1413,22 @@ static void draw_rows(rt_entry *t, const psp_gpu_state *st, float ymin, float ym
     if (y0 < y1) rows_mark(t, (uint32_t)y0, (uint32_t)y1);
 }
 
-/* ---- the twins' draws, queued (interpolation) ----
- * A twin draw right after each real one made the GPU switch framebuffers
- * twice per draw (~1,400 draws a frame in Clad 6), which cost more than the
- * drawing itself. They are queued and drawn in one run when the real draws
- * move to another target, or before anything that changes what they read or
- * where they draw: a twin copy or sync, a scratch copy of a twin, a texture
- * re-uploaded or freed, a vertex ring wrapping, a target or depth buffer
- * freed, a show. Same draws, same order per twin: the same picture. */
 typedef struct {
-    int kind;                            /* 0 screen-space (gl_draw), 1 transformed batch (tl_flush) */
+    int kind;
     psp_gpu_state st;
     depth_entry *d;
-    GLuint tex[IP_K];                    /* what each twin samples */
+    GLuint tex[IP_K];
     float uvs[2];
-    GLint first, count;                  /* kind 0: first vertex, vertices; kind 1: index byte offset, indices */
+    GLint first, count;
     int cull;
     GLint li[PSP_TL_NI * 4];
-    float u[PSP_TL_NU * 4];              /* kind 1: this frame's uniforms */
-    float up[PSP_TL_NU * 4];             /* kind 1: the same with the previous frame's matrices where they blend */
+    float u[PSP_TL_NU * 4];
+    float up[PSP_TL_NU * 4];
 } tq_entry;
 #define TQ_MAX 2048
 static tq_entry g_tq[TQ_MAX];
 static int g_tq_n, g_tlq_n;
-static rt_entry *g_tq_t;                 /* the target whose twin the queued draws go to */
+static rt_entry *g_tq_t;
 static uint64_t n_tq_runs, n_tq_draws;
 
 static void tl_issue(const GLint *li, uint32_t ifirst, int nidx, int cull);
@@ -1571,7 +1442,7 @@ static void twin_flush(void) {
     if (!t || !twin_ready(t)) return;
     static float u2[PSP_TL_NU * 4];
     g_pass = 1;
-    for (int k = 0; k < g_ip; k++) {                      /* each twin: the whole queue, at its fraction */
+    for (int k = 0; k < g_ip; k++) {
         g_tw = k;
         const float f = g_ipf[k];
         for (int i = 0; i < n; i++) {
@@ -1595,7 +1466,6 @@ static void twin_flush(void) {
     n_tq_draws += (uint64_t)n * (uint64_t)g_ip;
 }
 
-/* A slot for t's next twin draw (the queue drawn first if it is another target's or full). */
 static tq_entry *tq_add(rt_entry *t) {
     if (g_tq_n && (g_tq_t != t || g_tq_n >= TQ_MAX)) twin_flush();
     g_tq_t = t;
@@ -1612,24 +1482,16 @@ static int gl_draw(const psp_gpu_state *st, const psp_gpu_vertex *v, int nverts)
     rt_entry *t = draw_target(st, &d, &tex, uvs);
     if (!t) return 1;
 
-    /* Vertices into the ring. glBufferSubData, not glMapBufferRange: a map
-     * hands memory back to the caller, which makes a threaded driver (NVIDIA's
-     * default) wait for its worker thread on every draw -- 35% of the game
-     * thread in a profile of the lobby, at ~13,000 draws a second. A sub-data
-     * upload is queued like any other command. */
     GLint first;
     glBindBuffer(GL_ARRAY_BUFFER, g_vb);
-    if (g_vb_pos + (uint32_t)nverts > VB_VERTS) {            /* wrap: orphan the old storage */
-        twin_flush();                                        /* (queued twin draws still read it) */
+    if (g_vb_pos + (uint32_t)nverts > VB_VERTS) {
+        twin_flush();
         glBindBuffer(GL_ARRAY_BUFFER, g_vb);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)VB_VERTS * (GLsizeiptr)sizeof(psp_gpu_vertex), NULL, GL_STREAM_DRAW);
         g_vb_pos = 0;
     }
 #ifdef PSP2I_GLES
-    /* Mobile drivers (Mali, Adreno) treat a sub-data upload into a buffer the
-     * GPU may still read as a hazard: they copy the whole buffer or wait. The
-     * ring never rewrites a region before the wrap orphans it, so an
-     * unsynchronised map is safe and costs only the copy. */
+
     {
         const GLsizeiptr n = (GLsizeiptr)nverts * (GLsizeiptr)sizeof(psp_gpu_vertex);
         void *dst = glMapBufferRange(GL_ARRAY_BUFFER, (GLintptr)g_vb_pos * (GLintptr)sizeof(psp_gpu_vertex), n,
@@ -1651,7 +1513,7 @@ static int gl_draw(const psp_gpu_state *st, const psp_gpu_vertex *v, int nverts)
     draw_state(st, t, d, tex, &g_dp, uvs);
     glBindVertexArray(g_vao);
     glDrawArrays(GL_TRIANGLES, first, nverts);
-    if (g_ip && twin_ready(t)) {                          /* screen-space vertices: the same in the twins */
+    if (g_ip && twin_ready(t)) {
         tq_entry *q = tq_add(t);
         q->kind = 0; q->st = *st; q->d = d; q->uvs[0] = uvs[0]; q->uvs[1] = uvs[1];
         memcpy(q->tex, g_view2, sizeof q->tex);
@@ -1666,22 +1528,6 @@ static int gl_draw(const psp_gpu_state *st, const psp_gpu_vertex *v, int nverts)
     return 0;
 }
 
-/* A transformed triangle draw with the vertex work in TLVS_SRC (render.h
- * psp_gpu_tl): the game's vertex bytes and the triangle list into their
- * rings, the GE state as uniforms, culling by GL. Where the triangles land
- * is not known here, so the whole scissor counts as written.
- *
- * Draws are merged (batched): a draw whose state,
- * matrices, lights and culling equal the previous draw's is appended to it
- * -- its vertex bytes after the previous ones (placed a whole number of
- * vertices on, so one base address serves both), its indices moved by that
- * many vertices -- and the batch becomes one GL draw when something differs
- * or something is about to look at the targets (tl_flush). GL draws a draw's
- * triangles in order, so the pixels are the same; what goes is the per-draw
- * cost (target and texture lookups, uploads, ~20 GL calls): the shops, with
- * the lobby in view, made ~520 draws of ~57 triangles a frame. A draw that
- * samples the target it draws into (texture_view's scratch copy) is never
- * merged: the next one must see what it drew. */
 #define TLB_VBYTES (4u << 20)
 #define TLB_IDX    (1u << 20)
 static uint8_t  g_tlb_v[TLB_VBYTES];
@@ -1690,13 +1536,13 @@ static struct {
     int on, self, cull;
     psp_gpu_state st;
     float u[PSP_TL_NU * 4];
-    float up[PSP_TL_NU * 4];             /* the twins' start: the previous frame's matrices where they blend */
-    int32_t i[PSP_TL_NI * 4];            /* with the misalignment (LAYOUT0.y) zeroed */
+    float up[PSP_TL_NU * 4];
+    int32_t i[PSP_TL_NI * 4];
     rt_entry *t;
     depth_entry *d;
     GLuint tex, tex2[IP_K];
     float uvs[2];
-    uint32_t base, stride, vend;         /* staging: the byte vertex 0 is at; vertex size; bytes used */
+    uint32_t base, stride, vend;
     int nidx;
 } B;
 static uint64_t n_tl_gl_draws, n_tl_merged;
@@ -1705,8 +1551,7 @@ static void tl_flush(void) {
     if (!B.on) return;
     B.on = 0;
     const uint32_t vb = (B.vend + 3u) & ~3u, ib = (uint32_t)B.nidx * 4u;
-    /* Sub-data uploads into rings, orphaned on wrap (as gl_draw's vertices). */
-    if (g_tlq_n && (g_tlvb_pos + vb > g_tlvb_bytes || g_tlib_pos + ib > TLIB_BYTES)) twin_flush();   /* rings wrap below */
+    if (g_tlq_n && (g_tlvb_pos + vb > g_tlvb_bytes || g_tlib_pos + ib > TLIB_BYTES)) twin_flush();
     glBindBuffer(GL_TEXTURE_BUFFER, g_tlvb);
     if (g_tlvb_pos + vb > g_tlvb_bytes) {
         glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)g_tlvb_bytes, NULL, GL_STREAM_DRAW);
@@ -1715,7 +1560,7 @@ static void tl_flush(void) {
     glBufferSubData(GL_TEXTURE_BUFFER, (GLintptr)g_tlvb_pos, (GLsizeiptr)vb, g_tlb_v);
     const uint32_t vfirst = g_tlvb_pos;
     g_tlvb_pos += vb;
-    glBindVertexArray(g_tlvao);                     /* holds the index buffer binding */
+    glBindVertexArray(g_tlvao);
     if (g_tlib_pos + ib > TLIB_BYTES) {
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)TLIB_BYTES, NULL, GL_STREAM_DRAW);
         g_tlib_pos = 0;
@@ -1726,11 +1571,11 @@ static void tl_flush(void) {
 
     GLint li[PSP_TL_NI * 4];
     memcpy(li, B.i, sizeof li);
-    li[4 * PSP_TL_I_LAYOUT0 + 1] = (GLint)(vfirst + B.base);   /* where vertex 0 is in the ring */
+    li[4 * PSP_TL_I_LAYOUT0 + 1] = (GLint)(vfirst + B.base);
     draw_state(&B.st, B.t, B.d, B.tex, &g_tlp, B.uvs);
     tl_send_u(B.u);
     tl_issue(li, ifirst, B.nidx, B.cull);
-    if (g_ip && twin_ready(B.t)) {                        /* the twins' draws, matrices blended: queued */
+    if (g_ip && twin_ready(B.t)) {
         tq_entry *q = tq_add(B.t);
         q->kind = 1; q->st = B.st; q->d = B.d; q->uvs[0] = B.uvs[0]; q->uvs[1] = B.uvs[1];
         memcpy(q->tex, B.tex2, sizeof q->tex);
@@ -1742,7 +1587,6 @@ static void tl_flush(void) {
     }
 }
 
-/* The vertex stage's matrices, lights, ... (only the groups that changed). */
 static void tl_send_u(const float *u) {
     for (int k = 0; k < 4; k++) {
         const int first = TL_GROUPS[k][0], n = TL_GROUPS[k][1];
@@ -1753,7 +1597,6 @@ static void tl_send_u(const float *u) {
     }
 }
 
-/* One GL draw of a batch with its uniforms sent. */
 static void tl_issue(const GLint *li, uint32_t ifirst, int nidx, int cull) {
     if (!g_tl_sent || memcmp(g_tl_sent_i, li, sizeof g_tl_sent_i)) {
         glUniform4iv(u_tl_li, PSP_TL_NI, li);
@@ -1763,8 +1606,7 @@ static void tl_issue(const GLint *li, uint32_t ifirst, int nidx, int cull) {
     glActiveTexture(GL_TEXTURE0 + 2);
     glBindTexture(GL_TEXTURE_BUFFER, g_tltex);
     glActiveTexture(GL_TEXTURE0);
-    /* GL's window y is PSP y here (no flip), so GL's counter-clockwise --
-     * positive signed area -- is render.h's cull 1. */
+
     if (cull) {
         glEnable(GL_CULL_FACE);
         glFrontFace(GL_CCW);
@@ -1775,8 +1617,6 @@ static void tl_issue(const GLint *li, uint32_t ifirst, int nidx, int cull) {
     n_tl_gl_draws++;
 }
 
-/* Where the next draw's vertex bytes go in the batch so that its vertex 0 is
- * vertex *k of the batch: a word-aligned byte offset past what is there. */
 static int tl_place(uint32_t misalign, uint32_t vbytes, uint32_t *off, uint32_t *k) {
     const uint32_t s = B.stride;
     uint32_t kk = (B.vend + misalign - B.base + s - 1) / s;
@@ -1787,25 +1627,22 @@ static int tl_place(uint32_t misalign, uint32_t vbytes, uint32_t *off, uint32_t 
     return 0;
 }
 
-/* ---- interpolation: this frame's draws matched to the previous frame's ----------------------- */
-#define IP_MAX   4096                          /* transformed draws remembered per frame */
+#define IP_MAX   4096
 #define IP_HASH  8192
-#define IP_MATS  (PSP_TL_U_BONES + 24)         /* world, view, projection, texture generation, bones */
+#define IP_MATS  (PSP_TL_U_BONES + 24)
 typedef struct { uint64_t key; float u[IP_MATS * 4]; } ip_rec;
 static ip_rec   g_iprec[2][IP_MAX];
-static uint16_t g_ipidx[2][IP_HASH];           /* key -> record + 1 */
-static uint64_t g_ipcnt_key[IP_HASH];          /* this frame: draws seen per base key (ordinals) */
+static uint16_t g_ipidx[2][IP_HASH];
+static uint64_t g_ipcnt_key[IP_HASH];
 static uint16_t g_ipcnt_n[IP_HASH];
 static int      g_ipcur, g_ipn[2], g_ipprev_ok;
 static uint64_t g_ip_frame = (uint64_t)-1;
 static uint64_t n_ip_blend, n_ip_still, n_ip_new, n_ip_guard, n_ip_frames, n_ip_cam;
-#define IP_VIEWS 16                            /* distinct view matrices remembered per frame */
+#define IP_VIEWS 16
 static float    g_ipview[2][IP_VIEWS][12];
-static float    g_ipproj[2][IP_VIEWS][16];    /* the projection first seen with each view */
+static float    g_ipproj[2][IP_VIEWS][16];
 static int      g_ipnv[2];
 
-/* Two values into one key: the splitmix64 finaliser (Sebastiano Vigna,
- * splitmix64.c, public domain / CC0) of h's mix with v. */
 static uint64_t ip_mix(uint64_t h, uint64_t v) {
     uint64_t z = (h * 31u) ^ v;
     z += 0x9E3779B97F4A7C15ull;
@@ -1827,11 +1664,6 @@ static void ip_frame_check(void) {
     n_ip_frames++;
 }
 
-/* A 4x3 matrix (3 rows: 3 coefficients and the translation) moved little
- * enough between the frames (1/30 s apart) to be blended: its 3x3 part by
- * under 70% of its size (a turn of up to ~40 degrees), its translation by
- * under half its distance plus tmin (tmin < 0: any). Larger is a cut or
- * another object. */
 static int ip_ok43(const float *p, const float *c, float tmin) {
     float f = 0, d = 0, tc = 0, td = 0;
     for (int r = 0; r < 3; r++) {
@@ -1844,16 +1676,11 @@ static int ip_ok43(const float *p, const float *c, float tmin) {
     return 1;
 }
 
-/* The previous frame's values where a matrix blends (twin k draws at
- * up + g_ipf[k] * (this frame - up)). */
 static void ip_half(float *o, const float *p, const float *c, int n) {
     (void)c;
     for (int i = 0; i < n; i++) o[i] = p[i];
 }
 
-/* The twins' starting uniforms for this draw (u2): this frame's, with the
- * same draw's matrices from the previous frame where that draw is found and
- * moved little. */
 static void ip_blend(const psp_gpu_state *st, const psp_gpu_tl *tl, float *u2) {
     memcpy(u2, tl->u, sizeof(float) * 4 * PSP_TL_NU);
     ip_frame_check();
@@ -1864,7 +1691,6 @@ static void ip_blend(const psp_gpu_state *st, const psp_gpu_tl *tl, float *u2) {
     while (g_ipcnt_n[s] && g_ipcnt_key[s] != base) s = (s + 1) & (IP_HASH - 1);
     g_ipcnt_key[s] = base;
     const uint64_t key = ip_mix(base, g_ipcnt_n[s]++) | 1;
-    /* remember this draw */
     const int cur = g_ipcur;
     if (g_ipn[cur] < IP_MAX) {
         ip_rec *r = &g_iprec[cur][g_ipn[cur]];
@@ -1874,7 +1700,6 @@ static void ip_blend(const psp_gpu_state *st, const psp_gpu_tl *tl, float *u2) {
         while (g_ipidx[cur][h]) h = (h + 1) & (IP_HASH - 1);
         g_ipidx[cur][h] = (uint16_t)(++g_ipn[cur]);
     }
-    /* the cameras (view matrices) of this frame, for draws with no match */
     const float *cvv = tl->u + 4 * PSP_TL_U_VIEW;
     {
         int seen = 0;
@@ -1884,7 +1709,6 @@ static void ip_blend(const psp_gpu_state *st, const psp_gpu_tl *tl, float *u2) {
             memcpy(g_ipview[cur][g_ipnv[cur]++], cvv, sizeof g_ipview[cur][0]);
         }
     }
-    /* the same draw last frame */
     if (!g_ipprev_ok) { n_ip_new++; return; }
     const int prv = cur ^ 1;
     const ip_rec *p = NULL;
@@ -1893,11 +1717,7 @@ static void ip_blend(const psp_gpu_state *st, const psp_gpu_tl *tl, float *u2) {
         if (q->key == key) { p = q; break; }
     }
     if (!p) {
-        /* No match (it came into view, or the game drew a different number of
-         * pieces): it is still seen through the moving camera. Drawn with this
-         * frame's camera beside blended neighbours, map pieces parted (black
-         * lines in motion). The nearest of last frame's cameras gives it the
-         * halfway camera when the camera moved little; its world matrix stays. */
+
         const float *best = NULL, *bestp = NULL;
         float bd = 0;
         for (int k = 0; k < g_ipnv[prv]; k++) {
@@ -1907,7 +1727,7 @@ static void ip_blend(const psp_gpu_state *st, const psp_gpu_tl *tl, float *u2) {
         }
         if (best && ip_ok43(best, cvv, 16.0f)) {
             ip_half(u2 + 4 * PSP_TL_U_VIEW, best, cvv, 12);
-            const float *cp = tl->u + 4 * PSP_TL_U_PROJ;          /* and its projection, as matched draws */
+            const float *cp = tl->u + 4 * PSP_TL_U_PROJ;
             float f = 0, d = 0;
             for (int i = 0; i < 16; i++) { f += cp[i] * cp[i]; d += (bestp[i] - cp[i]) * (bestp[i] - cp[i]); }
             if (d <= 0.4f * 0.4f * f) ip_half(u2 + 4 * PSP_TL_U_PROJ, bestp, cp, 16);
@@ -1923,7 +1743,7 @@ static void ip_blend(const psp_gpu_state *st, const psp_gpu_tl *tl, float *u2) {
     if (!ip_ok43(pw, cw, 16.0f) || !ip_ok43(pv, cv, 16.0f)) { n_ip_guard++; return; }
     ip_half(u2 + 4 * PSP_TL_U_WORLD, pw, cw, 12);
     ip_half(u2 + 4 * PSP_TL_U_VIEW, pv, cv, 12);
-    {   /* projection: only a small change (a zoom) */
+    {
         const float *pp = p->u + 4 * PSP_TL_U_PROJ, *cp = c + 4 * PSP_TL_U_PROJ;
         float f = 0, d = 0;
         for (int i = 0; i < 16; i++) { f += cp[i] * cp[i]; d += (pp[i] - cp[i]) * (pp[i] - cp[i]); }
@@ -2052,17 +1872,10 @@ static void gl_cpu_access(uint32_t off, uint32_t size) {
     }
 }
 
-/* With the GE thread (psp_ge_thread_start) the targets live there: a game
- * access to VRAM first waits for the GE to finish what it was handed -- what
- * it would have seen without the thread -- and then, if it touches a target's
- * pages, has the readback done there. The GE's own VRAM reads (textures) are
- * on that thread already. */
 static void cpu_access_job(void *p) { const uint32_t *a = (const uint32_t *)p; gl_cpu_access(a[0], a[1]); }
 static uint64_t n_cpu_access_calls, n_vram_waits, vram_wait_us;
 static struct { uint32_t ra; uint64_t n, us; } g_vw[8];
 
-/* For the perf line: game VRAM accesses that waited for the GE thread
- * (count, us) and the 3 call sites that waited longest, "ra:ms" each. */
 void gl_ge_vram_waits(uint64_t *n, uint64_t *us, char *top, size_t cap) {
     *n = n_vram_waits; *us = vram_wait_us;
     top[0] = 0;
@@ -2079,7 +1892,7 @@ void gl_ge_vram_waits(uint64_t *n, uint64_t *us, char *top, size_t cap) {
 }
 static void gl_vram_hook(uint32_t off, uint32_t size) {
     if (!psp_ge_threaded() || psp_ge_on_thread()) { gl_cpu_access(off, size); return; }
-    {   /* how long game accesses to VRAM wait for the GE thread, and from where (perf line) */
+    {
         const uint64_t t0 = psp_sched_now_us();
         psp_ge_wait_idle();
         const uint64_t dt = psp_sched_now_us() - t0;
@@ -2102,10 +1915,6 @@ static void gl_vram_hook(uint32_t off, uint32_t size) {
     psp_ge_call(cpu_access_job, a, 1);
 }
 
-/* ---- presenting without a stall (as d3d11_present) ------------------------------------------------
- * While the display target is ahead of VRAM, each vblank queues an
- * asynchronous read of it into one of PRESENT_RING pixel buffers, with a
- * fence, and shows the newest one the GPU has finished. */
 #define PRESENT_RING 3
 static GLuint g_pbo[PRESENT_RING];
 static GLsync g_fence[PRESENT_RING];
@@ -2119,9 +1928,9 @@ static void fence_drop(int k) {
     if (g_fence[k]) { glDeleteSync(g_fence[k]); g_fence[k] = NULL; }
 }
 
-static const rt_entry *g_q_t;                  /* the target and its stamp at the last copy queued */
+static const rt_entry *g_q_t;
 static uint64_t g_q_stamp;
-static int g_scaled_shown;                     /* the last show came from the scaled target (gl_ge_show_scaled) */
+static int g_scaled_shown;
 static uint64_t n_present_skipped;
 
 int gl_ge_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w, int h) {
@@ -2135,10 +1944,7 @@ int gl_ge_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
         n_present_vram++;
         return 0;
     }
-    /* With a render scale, while the window is drawn straight from the scaled
-     * target, a copy for the CPU is not needed: only "a new frame" (1) or
-     * "the same" (2), `out` unchanged. A show that cannot use the target turns
-     * the copies back on. */
+
     if ((g_rs != 1.0f || g_ip) && g_scaled_shown) {
         if (t == g_q_t && t->wstamp == g_q_stamp) return 2;
         g_q_t = t;
@@ -2146,10 +1952,7 @@ int gl_ge_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
         n_present_skipped++;
         return 1;
     }
-    /* Queue a copy only when the target changed since the last one queued:
-     * presenting runs every vblank (120 a second at 120 fps) and the game
-     * draws a new frame into the other buffer, so most vblanks have nothing
-     * new to copy -- the copies already queued are still collected below. */
+
     if (t != g_q_t || t->wstamp != g_q_stamp) {
         g_q_t = t;
         g_q_stamp = t->wstamp;
@@ -2169,7 +1972,7 @@ int gl_ge_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         fence_drop(k);
         g_fence[k] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        glFlush();                                        /* start it now */
+        glFlush();
         g_present_fmt[k] = fmt;
         g_present_w[k] = w;
         g_present_pending[k] = 1;
@@ -2231,22 +2034,19 @@ int gl_ge_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
     return shown;
 }
 
-/* ---- the window: the composed frame scaled into the default framebuffer --------------------------- */
-
 static GLuint g_bprog, g_btex;
 static GLint u_bscale;
 static int g_btex_w, g_btex_h;
 
 static const char *BVS_SRC =
 GLSL_HEADER
-"uniform vec4 S; out vec2 v_uv;\n"                   /* S.xy: the frame's part of the texture */
+"uniform vec4 S; out vec2 v_uv;\n"
 "void main() {\n"
 "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
-"  v_uv = vec2(p.x, 1.0 - p.y) * S.xy;\n"             /* frame row 0 at the top of the window */
+"  v_uv = vec2(p.x, 1.0 - p.y) * S.xy;\n"
 "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
 "}\n";
 
-/* The frame as it is (the overlays are drawn with this program too). */
 static const char *BFS_SRC =
 GLSL_HEADER
 "uniform sampler2D F; in vec2 v_uv; out vec4 o_c;\n"
@@ -2262,7 +2062,6 @@ static int blit_ready(void) {
     return 1;
 }
 
-/* The texture bound to unit 0, its top-left sx x sy part, into the window. */
 static void blit_draw(float sx, float sy, int x, int y, int vw, int vh, int cw, int ch) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
@@ -2272,32 +2071,28 @@ static void blit_draw(float sx, float sy, int x, int y, int vw, int vh, int cw, 
     glViewport(0, 0, cw, ch);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    glViewport(x, ch - y - vh, vw, vh);                   /* window y from the bottom */
+    glViewport(x, ch - y - vh, vw, vh);
     glUseProgram(g_bprog);
     glUniform4f(u_bscale, sx, sy, 0.0f, 0.0f);
-    glBindSampler(0, sampler(g_rs != 1.0f, 1, 1));       /* a scaled frame is filtered to the window */
+    glBindSampler(0, sampler(g_rs != 1.0f, 1, 1));
     glBindVertexArray(g_xvao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-/* The displayed frame straight from its render target, when the GPU's copy
- * is the current one: no readback, no CPU conversion, no upload (on a phone
- * that round trip cost more than the frame itself). 0: the CPU's copy is the
- * current one (e.g. a video); use gl_ge_present + gl_blit_frame. */
 static uint64_t n_ip_shown1, n_ip_shown2;
 
 void gl_ge_set_interp(int n) {
     tl_flush();
     twin_flush();
-    n = n <= 0 ? 0 : n >= IP_K ? IP_K : 1;               /* 0, 1 or IP_K twins */
+    n = n <= 0 ? 0 : n >= IP_K ? IP_K : 1;
     if (n == g_ip) return;
-    for (int i = 0; i < MAX_RT; i++) if (g_rt[i].used) twin_free(&g_rt[i]);   /* the twins go (made again on use) */
+    for (int i = 0; i < MAX_RT; i++) if (g_rt[i].used) twin_free(&g_rt[i]);
     for (int i = 0; i < MAX_DEPTH; i++)
         for (int k = 0; k < IP_K; k++)
             if (g_depth[i].rb2[k]) { glDeleteRenderbuffers(1, &g_depth[i].rb2[k]); g_depth[i].rb2[k] = 0; g_depth[i].cleared2[k] = 0; }
     g_ip = n;
     g_show2 = 0;
-    for (int k = 0; k < n; k++) g_ipf[k] = (float)(k + 1) / (float)(n + 1);   /* 1/2; or 1/4, 1/2, 3/4 */
+    for (int k = 0; k < n; k++) g_ipf[k] = (float)(k + 1) / (float)(n + 1);
     g_ip_frame = (uint64_t)-1;
     g_ipn[0] = g_ipn[1] = 0;
     g_ipnv[0] = g_ipnv[1] = 0;
@@ -2329,10 +2124,6 @@ int gl_ge_present_direct(uint32_t addr, uint32_t stride, int fmt, int w, int h,
     return 1;
 }
 
-/* With a render scale: the scaled display target into the window, and over
- * it `layer` (0xAARRGGBB, w x h, transparent where alpha is 0: the menu,
- * counters), both in the rect x, y, vw, vh. 0 when the CPU's copy is the
- * current frame (then gl_blit_frame with the composed picture). */
 static GLuint g_lprog, g_ltex;
 static GLint u_lscale;
 static int g_ltex_w, g_ltex_h;
@@ -2343,7 +2134,7 @@ GLSL_HEADER
 
 int gl_ge_show_scaled(uint32_t addr, uint32_t stride, int fmt, const uint32_t *layer, int w, int h,
                       int x, int y, int vw, int vh, int cw, int ch) {
-    if (g_rs == 1.0f && !g_ip) return 0;                  /* (interpolation shows the twin from here too) */
+    if (g_rs == 1.0f && !g_ip) return 0;
     g_scaled_shown = gl_ge_present_direct(addr, stride, fmt, w, h, x, y, vw, vh, cw, ch);
     if (!g_scaled_shown) return 0;
     if (!layer) return 1;
@@ -2364,7 +2155,7 @@ int gl_ge_show_scaled(uint32_t addr, uint32_t stride, int fmt, const uint32_t *l
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, layer);
 #else
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, layer);   /* 0xAARRGGBB */
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, layer);
 #endif
     glViewport(x, ch - y - vh, vw, vh);
     glEnable(GL_BLEND);
@@ -2379,13 +2170,10 @@ int gl_ge_show_scaled(uint32_t addr, uint32_t stride, int fmt, const uint32_t *l
     return 1;
 }
 
-/* GPU time per shown frame (desktop GL, timer queries): from one call to the
- * next, the time the GPU spent on the commands between; results are read a
- * few frames later, without waiting. */
 #define GPU_Q 8
 static GLuint g_gq[GPU_Q];
 static int g_gq_head, g_gq_tail, g_gq_open, g_gq_ok = -1;
-static uint64_t n_gpu_frames, g_gpu_ns, g_gpu_hist[4];   /* <8.3, <16.7, <33.3, more (ms) */
+static uint64_t n_gpu_frames, g_gpu_ns, g_gpu_hist[4];
 
 void gl_ge_frame_mark(void) {
 #ifdef PSP2I_GLES
@@ -2397,7 +2185,7 @@ void gl_ge_frame_mark(void) {
     }
     if (!g_gq_ok) return;
     if (g_gq_open) { glEndQuery(GL_TIME_ELAPSED); g_gq_open = 0; g_gq_head = (g_gq_head + 1) % GPU_Q; }
-    while (g_gq_tail != g_gq_head) {                      /* finished ones */
+    while (g_gq_tail != g_gq_head) {
         GLint avail = 0;
         glGetQueryObjectiv(g_gq[g_gq_tail], GL_QUERY_RESULT_AVAILABLE, &avail);
         if (!avail) break;
@@ -2408,14 +2196,12 @@ void gl_ge_frame_mark(void) {
         g_gpu_hist[ns < 8333333u ? 0 : ns < 16666667u ? 1 : ns < 33333333u ? 2 : 3]++;
         g_gq_tail = (g_gq_tail + 1) % GPU_Q;
     }
-    if ((g_gq_head + 1) % GPU_Q == g_gq_tail) return;    /* all in flight: skip this frame */
+    if ((g_gq_head + 1) % GPU_Q == g_gq_tail) return;
     glBeginQuery(GL_TIME_ELAPSED, g_gq[g_gq_head]);
     g_gq_open = 1;
 #endif
 }
 
-/* A small 0xAARRGGBB image drawn over the window at x, y (top-left origin),
- * scaled to vw x vh, without clearing (the FPS counter). */
 int gl_draw_overlay(const uint32_t *px, int w, int h, int x, int y, int vw, int vh, int cw, int ch) {
     tl_flush();
     static GLuint tex;
@@ -2425,7 +2211,7 @@ int gl_draw_overlay(const uint32_t *px, int w, int h, int x, int y, int vw, int 
         if (tex) glDeleteTextures(1, &tex);
         tex = new_texture((uint32_t)w, (uint32_t)h);
         tw = w; th = h;
-        glBindTexture(GL_TEXTURE_2D, tex);               /* bytes B, G, R, A read as R, G, B, A */
+        glBindTexture(GL_TEXTURE_2D, tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
     }
@@ -2455,7 +2241,7 @@ int gl_blit_frame(const uint32_t *px, int w, int h, int x, int y, int vw, int vh
         g_btex = new_texture((uint32_t)w, (uint32_t)h);
         g_btex_w = w; g_btex_h = h;
 #ifdef PSP2I_GLES
-        glBindTexture(GL_TEXTURE_2D, g_btex);            /* bytes B, G, R, A read as R, G, B, A */
+        glBindTexture(GL_TEXTURE_2D, g_btex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
 #endif
@@ -2465,13 +2251,11 @@ int gl_blit_frame(const uint32_t *px, int w, int h, int x, int y, int vw, int vh
 #ifdef PSP2I_GLES
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
 #else
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, px);   /* 0xAARRGGBB */
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, px);
 #endif
     blit_draw(1.0f, 1.0f, x, y, vw, vh, cw, ch);
     return 0;
 }
-
-/* ---- setup ------------------------------------------------------------------------------------------- */
 
 static psp_gpu_backend GL_BACKEND = { "gl", gl_draw, gl_sync_vram, gl_vram_written, 1, NULL };
 
@@ -2486,8 +2270,6 @@ static void prog_uniforms(draw_prog *p) {
     glUniform1i(glGetUniformLocation(p->prog, "T"), 0);
 }
 
-/* The vertex work on the GPU (gl_draw_tl), when the context has what it
- * needs: buffer textures and the optional entry points (gl_load.h). */
 static void tl_init(void) {
 #ifndef PSP2I_GLES
     if (!p_glTexBuffer || !p_glUniform4fv || !p_glUniform4iv || !p_glDrawElements || !p_glCullFace || !p_glFrontFace) {
@@ -2506,7 +2288,7 @@ static void tl_init(void) {
     u_tl_li = glGetUniformLocation(g_tlp.prog, "LI");
     glUniform1i(glGetUniformLocation(g_tlp.prog, "VB"), 2);
     glUseProgram(0);
-    {   /* GL guarantees only 65536 texels in a buffer texture */
+    {
         GLint texels = 0;
         glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels);
         if ((uint64_t)texels * 4u < g_tlvb_bytes) g_tlvb_bytes = (uint32_t)texels * 4u;
@@ -2560,18 +2342,18 @@ int gl_ge_init(void) {
     glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(psp_gpu_vertex), (const void *)0);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(psp_gpu_vertex), (const void *)16);
     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(psp_gpu_vertex), (const void *)24);
-    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(psp_gpu_vertex), (const void *)40);   /* fog */
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(psp_gpu_vertex), (const void *)40);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
-    glGenVertexArrays(1, &g_xvao);                        /* attribute-less draws */
+    glGenVertexArrays(1, &g_xvao);
     glBindVertexArray(0);
 
-    glDisable(GL_CULL_FACE);                              /* culling is done before submission */
+    glDisable(GL_CULL_FACE);
     glDisable(GL_DITHER);
 #ifndef PSP2I_GLES
-    glEnable(GL_DEPTH_CLAMP);                             /* as DepthClipEnable = FALSE */
+    glEnable(GL_DEPTH_CLAMP);
 #endif
     glDepthRange(0.0, 1.0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);

@@ -1,17 +1,4 @@
-/* A web page over the game window. See web_overlay.h.
- *
- * The webview library (MIT, cmake/FetchWebView.cmake) wraps each system's own
- * engine; on Windows that is WebView2 (the Edge engine, part of Windows 10/11),
- * loaded by webview's built-in loader, so nothing is shipped with the game.
- * webview_create() with the game window as parent embeds the page as a child
- * window filling it; webview_run() then pumps the thread's messages (the game
- * window's too) until webview_terminate().
- *
- * Closing: a script added to every page draws a "Back to the game" bar and
- * maps Esc; the error page shown for an unreachable site runs no scripts, so
- * Esc and the controller (Cross, Start, Guide) are also polled natively on a
- * timer. Built without the library (offline configure), the page is opened in
- * the default browser instead. */
+
 
 #include "web_overlay.h"
 
@@ -34,7 +21,7 @@ extern "C" {
 static webview_t g_view;
 #ifdef _WIN32
 static HWND     g_parent;
-static LONG_PTR g_style;               /* the game window's style before the overlay */
+static LONG_PTR g_style;
 #endif
 
 void web_overlay_resize(void) {
@@ -60,13 +47,12 @@ static const char CLOSE_JS[] =
     "if(document.readyState!=='loading')bar();else document.addEventListener('DOMContentLoaded',bar);"
     "})();";
 
-static int g_by_player;                /* closed by the player (not WEB_POST_CLOSE) */
+static int g_by_player;
 #ifdef _WIN32
 static UINT_PTR g_timer;
-static volatile LONG g_posted;          /* web_overlay_post, done by poll_input */
+static volatile LONG g_posted;
 #endif
 
-/* The player (or the window) wants it closed: webview_run returns. */
 static void request_close(int by_player) {
     if (!g_view) return;
     if (by_player) g_by_player = 1;
@@ -80,19 +66,17 @@ static void on_close(const char *id, const char *req, void *arg) {
 }
 
 #ifdef _WIN32
-/* The controller as a mouse over the page (the real pointer, so the page
- * sees ordinary mouse input): left stick / D-pad move it, Circle clicks (held:
- * drags), right stick scrolls. Only while the game window is in front. */
+
 static void virtual_mouse(uint32_t b, uint8_t ax, uint8_t ay) {
     enum { P_UP = 0x0010, P_RIGHT = 0x0020, P_DOWN = 0x0040, P_LEFT = 0x0080, P_CIRCLE = 0x2000 };
-    static float fx, fy;                    /* sub-pixel remainder */
+    static float fx, fy;
     static int held;
     if (!g_parent || GetForegroundWindow() != g_parent) return;
     const UINT dpi = GetDpiForWindow(g_parent);
     const float scale = dpi ? (float)dpi / 96.0f : 1.0f;
     float dx = 0, dy = 0;
     const int sx = (int)ax - 128, sy = (int)ay - 128;
-    if (sx * sx + sy * sy > 24 * 24) {      /* outside the dead zone: speed grows with the push */
+    if (sx * sx + sy * sy > 24 * 24) {
         dx = (float)sx / 127.0f;
         dy = (float)sy / 127.0f;
         const float m = dx * dx + dy * dy;
@@ -109,7 +93,7 @@ static void virtual_mouse(uint32_t b, uint8_t ax, uint8_t ay) {
         fx += dx * scale; fy += dy * scale;
         const int mx = (int)fx, my = (int)fy;
         fx -= (float)mx; fy -= (float)my;
-        RECT r;                              /* kept inside the game window */
+        RECT r;
         GetClientRect(g_parent, &r);
         MapWindowPoints(g_parent, NULL, (POINT *)&r, 2);
         p.x += mx; p.y += my;
@@ -136,15 +120,13 @@ static void virtual_mouse(uint32_t b, uint8_t ax, uint8_t ay) {
         memset(&in, 0, sizeof in);
         in.type = INPUT_MOUSE;
         in.mi.dwFlags = MOUSEEVENTF_WHEEL;
-        in.mi.mouseData = (DWORD)(-ws * 40 / 127);        /* up = scroll up */
+        in.mi.mouseData = (DWORD)(-ws * 40 / 127);
         SendInput(1, &in, sizeof in);
     }
 }
 
-/* Each frame: the virtual mouse, and closing -- Esc or Cross / Start /
- * Guide, whatever page (or error page) is showing. */
 static void CALLBACK poll_input(HWND, UINT, UINT_PTR, DWORD) {
-    static int armed;                       /* only after everything is released (no carry-over press) */
+    static int armed;
     enum { P_START = 0x0008, P_CROSS = 0x4000 };
     const LONG posted = InterlockedExchange(&g_posted, 0);
     if (posted & WEB_POST_RESIZE) web_overlay_resize();
@@ -160,11 +142,9 @@ static void CALLBACK poll_input(HWND, UINT, UINT_PTR, DWORD) {
 }
 #endif
 
-/* The page, embedded in `parent` and sized to it; -1 (and the default
- * browser) without a web engine. */
 static int create_view(void *parent, const char *url) {
 #ifdef _WIN32
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);   /* WebView2 needs an STA; harmless if already set */
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 #endif
     g_by_player = 0;
     g_view = webview_create(0, parent);
@@ -179,9 +159,7 @@ static int create_view(void *parent, const char *url) {
     webview_init(g_view, CLOSE_JS);
     webview_navigate(g_view, url);
 #ifdef _WIN32
-    /* Embedded, webview creates its widget at 0 x 0 and only follows a window
-     * it owns: size it to the game window ourselves (its own WM_SIZE then
-     * sizes the page), keep it on top, and keep the game's drawing off it. */
+
     g_parent = (HWND)parent;
     g_style = GetWindowLongPtrW(g_parent, GWL_STYLE);
     SetWindowLongPtrW(g_parent, GWL_STYLE, g_style | WS_CLIPCHILDREN);
@@ -223,7 +201,7 @@ void web_overlay_post(int what) {
 #endif
 }
 
-#else  /* built without the webview library */
+#else
 
 int web_overlay_show(void *parent, const char *url) {
     (void)parent;

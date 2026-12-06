@@ -1,11 +1,4 @@
-/* OpenGL 3.3 core (or OpenGL ES 3.0 with PSP2I_GLES, for Android): the types,
- * constants and entry points the GE backend (gl_ge.c) and the presenter use,
- * loaded at run time through a callback.
- *
- * No GL headers or loader libraries: a platform supplies a current 3.3 core
- * context and a "get function address" callback (wglGetProcAddress here; SDL_
- * GL_GetProcAddress, eglGetProcAddress or glXGetProcAddress elsewhere), and
- * everything else is portable. */
+
 #ifndef PSP2I_GL_LOAD_H
 #define PSP2I_GL_LOAD_H
 
@@ -131,7 +124,6 @@ typedef struct __GLsync *GLsync;
 #define GL_R32UI 0x8236
 #define GL_ELEMENT_ARRAY_BUFFER 0x8893
 
-/* X(return type, name, parameters) -- one line per entry point used. */
 #define GL_FUNCS(X) \
     X(GLenum, glGetError, (void)) \
     X(const GLubyte *, glGetString, (GLenum)) \
@@ -207,8 +199,6 @@ typedef struct __GLsync *GLsync;
     X(void, glDeleteSync, (GLsync)) \
     GL_FUNCS_VARIANT(X)
 
-/* What OpenGL ES 3.0 spells differently: float depth calls, and a fragment
- * shader's single output needs no binding. */
 #ifdef PSP2I_GLES
 #define GL_FUNCS_VARIANT(X) \
     X(void, glClearDepthf, (GLfloat)) \
@@ -220,9 +210,6 @@ typedef struct __GLsync *GLsync;
     X(void, glBindFragDataLocation, (GLuint, GLuint, const GLchar *))
 #endif
 
-/* Entry points that may be missing: loaded when there, not required. The
- * GE's vertex work on the GPU (gl_ge.c, gl_draw_tl) needs them; without
- * them it stays on the CPU. */
 #define GL_FUNCS_OPT(X)     X(void, glTexBuffer, (GLenum, GLenum, GLuint))     X(void, glUniform4fv, (GLint, GLsizei, const GLfloat *))     X(void, glUniform4iv, (GLint, GLsizei, const GLint *))     X(void, glDrawElements, (GLenum, GLsizei, GLenum, const void *))     X(void, glCullFace, (GLenum))     X(void, glFrontFace, (GLenum)) \
     X(void, glGenQueries, (GLsizei, GLuint *)) X(void, glBeginQuery, (GLenum, GLuint)) X(void, glEndQuery, (GLenum)) \
     X(void, glGetQueryObjectiv, (GLuint, GLenum, GLint *)) X(void, glGetQueryObjectui64v, (GLuint, GLenum, GLuint64 *))
@@ -232,7 +219,6 @@ GL_FUNCS(GL_DECLARE)
 GL_FUNCS_OPT(GL_DECLARE)
 #undef GL_DECLARE
 
-/* Call through the loaded pointers under the usual names. */
 #define glGetError p_glGetError
 #define glGetString p_glGetString
 #define glGetIntegerv p_glGetIntegerv
@@ -326,20 +312,14 @@ GL_FUNCS_OPT(GL_DECLARE)
 #define glBindFragDataLocation p_glBindFragDataLocation
 #endif
 
-/* The first line of every shader: GLSL 330 core, or GLSL ES 300 with full
- * precision. */
 #ifdef PSP2I_GLES
 #define GLSL_HEADER "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
 #else
 #define GLSL_HEADER "#version 330 core\n"
 #endif
 
-/* Load every entry point through get(name). 0 when all were found; else the
- * count missing (each is named on stderr). */
 int gl_load(void *(*get)(const char *name));
 
-/* Compile and link a vertex + fragment shader pair (GLSL 330 core). 0 on failure
- * (the log goes to stderr, prefixed by `what`). */
 GLuint gl_program(const char *what, const char *vs, const char *fs);
 
 #endif

@@ -1,4 +1,3 @@
-/* The game's log files. See logfile.h. */
 
 #include "logfile.h"
 
@@ -9,9 +8,6 @@
 #  include <sys/stat.h>
 #endif
 
-/* A log opened for appending; one over LOG_ROTATE_BYTES becomes <name>.old
- * first (replacing the previous .old), so the logs stop growing without end
- * (they reached 74 MB, written and rescanned all session). */
 #define LOG_ROTATE_BYTES (16L * 1024 * 1024)
 FILE *log_open_rotated(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -28,8 +24,6 @@ FILE *log_open_rotated(const char *path) {
     return fopen(path, "a");
 }
 
-/* <base>/logs/<name>: every log goes in the logs folder next to the exe (on
- * Android, in the data folder), made on first use. */
 void log_path(char *out, size_t cap, const char *base, const char *name) {
     snprintf(out, cap, "%s/logs", base);
 #ifdef _WIN32

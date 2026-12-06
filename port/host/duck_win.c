@@ -1,15 +1,4 @@
-/* Attenuation: is another program playing sound? (Discord, a video in the
- * browser, ...) -- for audio_sdl.c, which then turns the game down.
- *
- * Windows keeps one audio session per program on each output device, with a
- * peak meter. A background thread looks at the default output device's
- * sessions every 250 ms: a session with a peak above a whisper counts as
- * "other audio" unless it is the game itself. The game itself is: this
- * process, any process started by it (directly or further down, e.g. the
- * website page's browser processes), another copy of the game (the second
- * client) and the system sounds. Only the time other audio was last heard is
- * shared with the audio thread (one atomic value); the game thread never
- * waits on Windows audio. */
+
 #include "duck.h"
 
 #ifdef _WIN32
@@ -29,21 +18,18 @@ static const GUID IID_IAudioSessionManager2_ = { 0x77AA99A0, 0x1BD6, 0x484F, { 0
 static const GUID IID_IAudioSessionControl2_ = { 0xBFB7FF88, 0x7239, 0x4FC9, { 0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D } };
 static const GUID IID_IAudioMeterInformation_ = { 0xC02216F6, 0x8C67, 0x4B5B, { 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64 } };
 
-#define PEAK_THRESHOLD 0.02f              /* about -34 dBFS: silence and hiss do not count */
+#define PEAK_THRESHOLD 0.02f
 
-static volatile LONG64 g_heard_ms;         /* GetTickCount64 when other audio was last heard */
+static volatile LONG64 g_heard_ms;
 static volatile LONG   g_running;
 
-/* ---- which processes are the game ----------------------------------------- */
-
-static char g_self_exe[MAX_PATH];          /* this program's file name, e.g. psp2i.exe */
+static char g_self_exe[MAX_PATH];
 
 static const char *base_name(const char *p) {
     const char *s = strrchr(p, '\\');
     return s ? s + 1 : p;
 }
 
-/* A process's file name ("" if it cannot be read). */
 static void exe_name(DWORD pid, char *out, DWORD size) {
     out[0] = '\0';
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -54,8 +40,6 @@ static void exe_name(DWORD pid, char *out, DWORD size) {
     CloseHandle(h);
 }
 
-/* 1 if `pid` was started by this process, directly or through others
- * (parents followed up to 8 levels in a snapshot of all processes). */
 static int descends_from_self(DWORD pid) {
     const DWORD self = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -74,7 +58,6 @@ static int descends_from_self(DWORD pid) {
     return found;
 }
 
-/* Answers kept per process id (rebuilt every 30 s, as ids are reused). */
 #define CACHE_N 32
 static struct { DWORD pid; int ours; char name[64]; } g_cache[CACHE_N];
 static int       g_cache_n;
@@ -98,10 +81,6 @@ static int is_game(DWORD pid, const char **name) {
     return ours;
 }
 
-/* ---- the watch ----------------------------------------------------------- */
-
-/* The process id of another program making sound right now on the default
- * output (its file name in `who`), or 0. */
 static DWORD others_playing(IMMDeviceEnumerator *en, char *who, size_t who_size) {
     IMMDevice *dev = NULL;
     IAudioSessionManager2 *mgr = NULL;

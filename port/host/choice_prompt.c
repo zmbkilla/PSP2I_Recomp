@@ -1,4 +1,3 @@
-/* The two-choice prompt (choice_prompt.h). */
 #include "choice_prompt.h"
 
 #include <string.h>
@@ -9,7 +8,7 @@ void cp_open(choice_prompt *p, const char *title, const char *a, const char *not
     p->title = title;
     p->item[0] = a; p->note[0] = note_a;
     p->item[1] = b; p->note[1] = note_b;
-    p->prev = ~0u;                     /* buttons already held answer nothing */
+    p->prev = ~0u;
     p->open = 1;
 }
 
@@ -54,7 +53,7 @@ static void fill(menu_image *img, int x, int y, int w, int h, uint32_t argb) {
 
 void cp_draw(const choice_prompt *p, menu_image *img) {
     if (!p->open) return;
-    const int lh = p->nbody ? p->nbody * 10 + 4 : 0;          /* the body's height */
+    const int lh = p->nbody ? p->nbody * 10 + 4 : 0;
     const int bw = 6 * 50, bh = 76 + lh, x = (img->w - bw) / 2, y = (img->h - bh) / 2;
     fill(img, x - 1, y - 1, bw + 2, bh + 2, 0xFF6080A0u);
     fill(img, x, y, bw, bh, 0xF0101820u);

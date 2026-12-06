@@ -1,23 +1,4 @@
-/* Object lifetimes by kind and frame rate (not in prod).
- *
- * Every block from the game's two allocators is timed from allocation to
- * free: the general heap (0x08D5D46C, freed by 0x08D5D5AC; effects and most
- * objects) and the object heap (0x08D5C914 / 0x08D5CAA4, behind new / delete
- * 0x089F7EE8 / 0x089F7F1C). A kind is the code that asked (past the
- * allocator's wrappers), the size, the effect being played when it was made
- * (0x08AE4FFC) and the first word at free when it is a vtable (0x08E0xxxx..
- * 0x08E9xxxx; a destructor leaves its base class's there). Each kind's count
- * and mean life are kept per frame rate (30 / 60 / 120, the game's fps at
- * allocation), and every 5 s (and at exit) logs/lifetimes.txt is rewritten: kinds that
- * live longer at 120 than at 60 first, then what is still alive the longest.
- *
- * Leaving an area frees hundreds of blocks at once, and their "life" is only
- * how long the player stayed there. Frees wait 0.5 s in a queue: those in a
- * 250 ms window with over 400 frees (an area change) are dropped, the rest
- * counted -- what dies in play, as a shot does.
- *
- * Made for the 120 fps bug where a homing shot outlives its barrage: playing
- * at 120 and at 60 where it happens is all it needs, nothing to time. */
+
 #include "lifetime.h"
 #include "logfile.h"
 
@@ -30,15 +11,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FPS_INT   0x08EDA558u              /* the game's frame rate (int) */
-#define LIVE_SLOTS (1u << 16)              /* power of two */
+#define FPS_INT   0x08EDA558u
+#define LIVE_SLOTS (1u << 16)
 #define KIND_SLOTS (1u << 13)
 #define REPORT_US 5000000ull
-#define WIN_US    250000ull                /* free-burst window */
-#define BURST     400                      /* frees in one window: an area change */
-#define PEND      (1u << 15)               /* frees waiting for their window to close (power of two) */
+#define WIN_US    250000ull
+#define BURST     400
+#define PEND      (1u << 15)
 
-typedef struct { uint32_t ptr, size, caller, res; uint64_t t0; uint8_t rate, used; } live_t;   /* used: 0 free, 1 live, 2 removed */
+typedef struct { uint32_t ptr, size, caller, res; uint64_t t0; uint8_t rate, used; } live_t;
 typedef struct { uint32_t caller, size, res, vt; uint32_t n[3]; double sum[3], max[3]; } kind_t;
 
 static live_t *g_live;
@@ -66,7 +47,7 @@ static int rate_index(void) {
     return fps <= 45 ? 0 : fps <= 90 ? 1 : 2;
 }
 
-static void live_rebuild(void) {                 /* drops the removed entries */
+static void live_rebuild(void) {
     live_t *old = g_live;
     g_live = (live_t *)calloc(LIVE_SLOTS, sizeof *g_live);
     g_live_used = g_live_dead = 0;
@@ -105,7 +86,7 @@ static kind_t *kind_get(uint32_t caller, uint32_t size, uint32_t res, uint32_t v
 
 static double mean(const kind_t *k, int r) { return k->n[r] ? k->sum[r] / k->n[r] : 0.0; }
 
-static double ratio(const kind_t *k) {           /* 120 against 60; 0 when either has under 3 */
+static double ratio(const kind_t *k) {
     return k->n[1] >= 3 && k->n[2] >= 3 && mean(k, 1) > 0 ? mean(k, 2) / mean(k, 1) : 0.0;
 }
 
@@ -171,7 +152,7 @@ void lifetime_alloc(uint32_t ptr, uint32_t size, uint32_t caller) {
     if (!g_live || !ptr) return;
     if (g_live_used + g_live_dead >= LIVE_SLOTS * 3 / 4) live_rebuild();
     if (g_live_used >= LIVE_SLOTS * 3 / 4) return;
-    live_t *e = live_find(ptr);                  /* a block the game freed past our hooks */
+    live_t *e = live_find(ptr);
     if (!e) {
         uint32_t j = (ptr * 2654435761u) & (LIVE_SLOTS - 1);
         while (g_live[j].used == 1) j = (j + 1) & (LIVE_SLOTS - 1);
@@ -193,7 +174,6 @@ static void count_kind(const pend_t *p) {
     if (p->life > k->max[p->rate]) k->max[p->rate] = p->life;
 }
 
-/* Frees whose window has closed (two windows ago): counted, or dropped in a burst. */
 static void settle(uint64_t now_slot, int all) {
     while (g_pt != g_ph) {
         const pend_t *p = &g_pend[g_pt];
@@ -212,7 +192,7 @@ static void lifetime_free(uint32_t ptr) {
     const uint32_t w = (uint32_t)(slot & 63), first = psp_read32(ptr);
     if (g_wslot[w] != slot) { g_wslot[w] = slot; g_wcount[w] = 0; }
     g_wcount[w]++;
-    if (((g_ph + 1) & (PEND - 1)) == g_pt) settle(slot, 1);   /* full: settle all now */
+    if (((g_ph + 1) & (PEND - 1)) == g_pt) settle(slot, 1);
     g_pend[g_ph] = (pend_t){ e->caller, e->size, e->res, first >= 0x08E00000u && first < 0x08EA0000u ? first : 0,
                              (double)(now - e->t0) / 1e6, slot, e->rate };
     g_ph = (g_ph + 1) & (PEND - 1);
@@ -230,7 +210,6 @@ void lifetime_finish(void) {
     report(psp_sched_now_us());
 }
 
-/* the code that asked: past new's wrapper, which keeps its ra at 0($sp) */
 static uint32_t object_caller(void) {
     const uint32_t ra = psp_cpu.r[31];
     return ra >= 0x089F7EE8u && ra < 0x089F7F1Cu ? psp_read32(psp_cpu.r[29]) - 8 : ra - 8;

@@ -1,19 +1,4 @@
-/* ATRAC3plus decoding for the runtime (psp_atrac_set_codec) through
- * psp2i_atrac.dll -- FFmpeg's ATRAC decoder (FFmpeg release n5.1.4, LGPL-2.1+)
- * with this project's own compat layer, built by port/atrac_dll. It replaces
- * the FFmpeg DLLs.
- *
- * The DLL is loaded at run time and only its small C interface is used
- * (port/atrac_dll/at3_export.c), so this file and the rest of the game stay
- * MIT; anyone may swap in their own build of the decoder. Without the DLL,
- * ATRAC music is silent and everything else runs.
- *
- * ATRAC3 (not plus) needs the stream's codec extra data, which the runtime's
- * codec interface does not carry; it is reported unsupported (silent), as
- * before. PSP2i uses ATRAC3plus.
- *
- * Android and other Unix-likes load libpsp2i_atrac.so (the same source, built
- * by atrac_dll/CMakeLists.txt) with dlopen. */
+
 
 #include "atrac_at3.h"
 
@@ -51,9 +36,6 @@ typedef struct {
     float l[2048], r[2048];
 } dec;
 
-/* Music volume (menu MUSIC VOLUME), applied as the music is decoded, times the
- * ducking while other programs play sound (atrac_at3_set_duck), which moves
- * smoothly toward its target: down in about 0.15 s, up in about 0.5 s. */
 static float g_gain = 1.0f;
 static volatile float g_duck_target = 1.0f;
 static float g_duck = 1.0f;
@@ -84,11 +66,11 @@ static int dec_decode(void *p, const uint8_t *frame, int size, int16_t *out, int
     dec *d = (dec *)p;
     int n = 0;
     const int rc = A.decode(d->ctx, d->l, d->r, &n, frame, size);
-    if (rc < 0) return ++d->fails > 64 ? -1 : 0;        /* a bad frame is silence; one that never recovers, given up */
+    if (rc < 0) return ++d->fails > 64 ? -1 : 0;
     d->fails = 0;
     if (n > 2048) n = 2048;
     if (n > max) n = max;
-    const float *r = d->channels == 2 ? d->r : d->l;    /* mono: duplicated */
+    const float *r = d->channels == 2 ? d->r : d->l;
     const float target = g_duck_target, down = 1.0f / (0.15f * 44100.0f), up = 1.0f / (0.5f * 44100.0f);
     float duck = g_duck;
     for (int i = 0; i < n; i++) {
@@ -126,7 +108,7 @@ static void *lib_open(const char *dir) {
     char path[900];
     snprintf(path, sizeof path, "%s/" AT3_LIB, dir ? dir : ".");
     void *m = dir ? dlopen(path, RTLD_NOW) : NULL;
-    return m ? m : dlopen(AT3_LIB, RTLD_NOW);            /* Android: from the app's native libraries */
+    return m ? m : dlopen(AT3_LIB, RTLD_NOW);
 }
 static void *lib_sym(void *m, const char *name) { return dlsym(m, name); }
 static void lib_close(void *m) { dlclose(m); }

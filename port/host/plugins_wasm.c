@@ -1,36 +1,12 @@
-/* plugins_wasm.c -- WebAssembly plugins: one .wasm file for every platform.
- *
- * A .wasm plugin is run by WAMR (WebAssembly Micro Runtime, Apache-2.0 WITH
- * LLVM-exception, third_party/wamr) in its interpreter -- no code generation,
- * so it runs where JIT is not allowed. The plugin's side of the bridge is in
- * psp2i_plugin.h (its __wasm__ section): the module builds a psp2i_api from
- * the functions below (imports of module "psp2i") and is entered through its
- * exports psp2i_wasm_init / psp2i_wasm_hook / psp2i_wasm_event.
- *
- * Every registration the module makes goes to the game's own psp2i_api with
- * a native trampoline in front (tramp_hook, tramp_event), so the chains,
- * the menu switch and the ad hoc rule of plugins.c apply unchanged.
- *
- * Re-entry across PSP threads. Each PSP thread runs on its own host fiber.
- * A hook that calls the original (or call_guest) may wait inside the game,
- * the game switches threads, and another thread may enter the same module
- * before the first one returns. Two things in a module are stacks that must
- * stay last-in-first-out: WAMR's frame stack (one per exec env) and the C
- * shadow stack in the module's memory (the __stack_pointer global). So a
- * module has execution contexts (wctx_t): an exec env plus its own region
- * of shadow stack. A thread entering takes a free context (or the one it is
- * already inside, when the entry is nested); one that leaves for the game
- * notes its shadow-stack pointer and puts it back when it returns. A thread
- * waiting inside a module keeps its context; only then is a second one made
- * (from the module's heap). */
+
 
 #include "plugins_wasm.h"
 
 #include "wasm_export.h"
-#include "wasm_exec_env.h"                  /* WASMExecEnv: its shadow-stack bounds */
-#include "wasm_runtime.h"                   /* WASMModuleInstance: the __stack_pointer global */
+#include "wasm_exec_env.h"
+#include "wasm_runtime.h"
 
-#include <psprecomp/hle.h>                  /* psp_sched_current_thread */
+#include <psprecomp/hle.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -43,22 +19,22 @@
 #  include <sys/stat.h>
 #endif
 
-#define WASM_FRAME_STACK  (64 * 1024)       /* WAMR's frame / operand stack per context */
-#define MIN_REGION        (16 * 1024)       /* a second context's shadow stack: the module's size, within these */
+#define WASM_FRAME_STACK  (64 * 1024)
+#define MIN_REGION        (16 * 1024)
 #define MAX_REGION        (256 * 1024)
 
 typedef struct {
     wasm_exec_env_t env;
-    uint32_t top, size;                     /* its shadow-stack region, [top - size, top) */
-    uint32_t owner;                         /* the PSP thread inside it (depth > 0) */
-    int      depth;                         /* entries of that thread, nested */
-    uint32_t cur;                           /* the shadow-stack pointer when it last left for the game */
+    uint32_t top, size;
+    uint32_t owner;
+    int      depth;
+    uint32_t cur;
 } wctx_t;
 
 typedef struct { psp2i_call *call; int called, used; } wcall_t;
 
 struct wplug;
-typedef struct { struct wplug *w; uint32_t fn, user; } wrec_t;   /* one registration */
+typedef struct { struct wplug *w; uint32_t fn, user; } wrec_t;
 
 typedef struct wplug {
     const psp2i_api *api;
@@ -73,7 +49,7 @@ typedef struct wplug {
     wrec_t **recs;
     int nrecs;
     uint32_t region;
-    int dead;                               /* trapped: its hooks pass through, its events are skipped */
+    int dead;
     char name[64], version[32];
     char map[2][1100];
     char *maps[2];
@@ -83,7 +59,6 @@ typedef struct wplug {
 
 static wplug_t *W(wasm_exec_env_t e) { return (wplug_t *)wasm_runtime_get_custom_data(wasm_runtime_get_module_inst(e)); }
 
-/* The module's __stack_pointer (NULL: it has none, so no shadow stack to keep). */
 static uint32_t *sp_slot(wplug_t *w) {
     WASMModuleInstance *m = (WASMModuleInstance *)w->inst;
     const uint32 i = m->module->aux_stack_top_global_index;
@@ -91,16 +66,12 @@ static uint32_t *sp_slot(wplug_t *w) {
     return (uint32_t *)(m->global_data + m->e->globals[i].data_offset);
 }
 
-/* A context's shadow-stack region, which WAMR checks every move of the
- * pointer against (as its own thread support sets it). */
 static void set_region(wasm_exec_env_t env, uint32_t top, uint32_t size) {
     WASMExecEnv *x = (WASMExecEnv *)env;
     x->aux_stack_bottom = (uintptr_t)top;
     x->aux_stack_boundary = (uintptr_t)top - size;
 }
 
-/* WAMR checks the host stack it runs on against a bound; each fiber has its
- * own stack, so the bound is the current one's. */
 static void set_native_bound(wasm_exec_env_t env) {
 #ifdef _WIN32
     typedef VOID (WINAPI *limits_fn)(PULONG_PTR, PULONG_PTR);
@@ -112,15 +83,13 @@ static void set_native_bound(wasm_exec_env_t env) {
     }
     if (limits) {
         ULONG_PTR lo = 0, hi = 0;
-        limits(&lo, &hi);                   /* the running fiber's stack (Windows switches them with the fiber) */
+        limits(&lo, &hi);
         wasm_runtime_set_native_stack_boundary(env, (uint8_t *)(lo + 64 * 1024));
         return;
     }
 #endif
-    wasm_runtime_set_native_stack_boundary(env, (uint8_t *)1);   /* no reliable bound for this stack: unchecked */
+    wasm_runtime_set_native_stack_boundary(env, (uint8_t *)1);
 }
-
-/* ---- execution contexts ---- */
 
 static wctx_t *ctx_new(wplug_t *w) {
     wctx_t **grown = (wctx_t **)realloc(w->ctx, (size_t)(w->nctx + 1) * sizeof *w->ctx);
@@ -131,13 +100,13 @@ static wctx_t *ctx_new(wplug_t *w) {
     c->env = wasm_runtime_create_exec_env(w->inst, WASM_FRAME_STACK);
     if (!c->env) { free(c); return NULL; }
     uint32_t *sp = sp_slot(w);
-    if (w->nctx == 0) {                     /* the first: the module's own shadow stack (WAMR set its bounds) */
+    if (w->nctx == 0) {
         if (sp) {
             const WASMModule *m = ((WASMModuleInstance *)w->inst)->module;
             c->top = (uint32_t)m->aux_stack_bottom;
             c->size = m->aux_stack_size;
         }
-    } else if (sp) {                        /* another: a region from the module's heap */
+    } else if (sp) {
         void *native = NULL;
         const uint64_t app = wasm_runtime_module_malloc(w->inst, w->region, &native);
         const uint32_t top = (uint32_t)(app + w->region) & ~15u;
@@ -157,7 +126,6 @@ static wctx_t *ctx_new(wplug_t *w) {
     return c;
 }
 
-/* The context the running PSP thread is inside, or NULL. */
 static wctx_t *ctx_mine(wplug_t *w, uint32_t uid) {
     for (int i = 0; i < w->nctx; i++) if (w->ctx[i]->depth > 0 && w->ctx[i]->owner == uid) return w->ctx[i];
     return NULL;
@@ -168,7 +136,6 @@ static int any_inside(const wplug_t *w) {
     return 0;
 }
 
-/* Run an export of the module on the running thread's context. 1 = ran. */
 static int enter(wplug_t *w, wasm_function_inst_t f, uint32_t argc, uint32_t *argv) {
     if (!f) return 0;
     const uint32_t uid = psp_sched_current_thread();
@@ -176,7 +143,7 @@ static int enter(wplug_t *w, wasm_function_inst_t f, uint32_t argc, uint32_t *ar
     const uint32_t prev = sp ? *sp : 0;
     wctx_t *c = ctx_mine(w, uid);
     uint32_t start;
-    if (c) start = c->cur;                  /* nested: below its frames still live */
+    if (c) start = c->cur;
     else {
         for (int i = 0; i < w->nctx && !c; i++) if (w->ctx[i]->depth == 0) c = w->ctx[i];
         if (!c) c = ctx_new(w);
@@ -201,8 +168,6 @@ static int enter(wplug_t *w, wasm_function_inst_t f, uint32_t argc, uint32_t *ar
     return ok;
 }
 
-/* Around a call into the game that may switch PSP threads: the module's
- * shadow-stack pointer is this thread's again when it comes back. */
 typedef struct { wctx_t *c; uint32_t s, old; } away_t;
 
 static void leave(wplug_t *w, away_t *a) {
@@ -218,8 +183,6 @@ static void back(wplug_t *w, const away_t *a) {
     if (sp) *sp = a->s;
     if (a->c) a->c->cur = a->old;
 }
-
-/* ---- calls in progress (call->original from inside the module) ---- */
 
 static uint32_t call_new(wplug_t *w, psp2i_call *call) {
     int k = 0;
@@ -241,8 +204,6 @@ static wcall_t *call_get(wplug_t *w, uint32_t h) {
     return h >= 1 && (int)h <= w->ncalls && w->calls[h - 1].used ? &w->calls[h - 1] : NULL;
 }
 
-/* ---- the trampolines registered with the game ---- */
-
 static void tramp_hook(psp2i_call *call, void *user) {
     wrec_t *r = (wrec_t *)user;
     wplug_t *w = r->w;
@@ -252,7 +213,7 @@ static void tramp_hook(psp2i_call *call, void *user) {
     const int ok = enter(w, w->f_hook, 4, argv);
     const int called = w->calls[h - 1].called;
     w->calls[h - 1].used = 0;
-    if (!ok && !called) call->original(call);   /* it stopped before passing the call on */
+    if (!ok && !called) call->original(call);
 }
 
 static void tramp_event(void *user) {
@@ -262,7 +223,6 @@ static void tramp_event(void *user) {
     enter(r->w, r->w->f_event, 2, argv);
 }
 
-/* Callbacks with values: psp2i_wasm_event3(fn, user, kind, a, b, c). */
 static void tramp_int(int value, void *user) {
     wrec_t *r = (wrec_t *)user;
     if (r->w->dead) return;
@@ -286,8 +246,6 @@ static wrec_t *rec_new(wplug_t *w, uint32_t fn, uint32_t user) {
     w->recs[w->nrecs++] = r;
     return r;
 }
-
-/* ---- the imports (module "psp2i") ---- */
 
 static uint32_t n_api_version(wasm_exec_env_t e) { return W(e)->api->version; }
 
@@ -382,7 +340,7 @@ static void n_call_original(wasm_exec_env_t e, uint32_t handle) {
     wcall_t *k = call_get(w, handle);
     if (!k) { w->api->log("call->original of a call that has ended; ignored"); return; }
     psp2i_call *call = k->call;
-    k->called = 1;                          /* (k may move while the game runs: not used after) */
+    k->called = 1;
     away_t a;
     leave(w, &a);
     call->original(call);
@@ -405,7 +363,6 @@ static void n_overlay_text(wasm_exec_env_t e, int32_t line, const char *text, ui
     wplug_t *w = W(e);
     if (HAS(w, overlay_text)) w->api->overlay_text(line, text, rgb);
 }
-/* (pressed 1: the pressed bits; asked right after the held ones, so both come from one read) */
 static uint32_t n_buttons(wasm_exec_env_t e, int32_t pressed) {
     wplug_t *w = W(e);
     static uint32_t last_pressed;
@@ -456,10 +413,8 @@ static NativeSymbol g_syms[] = {
     SYM(on_enable, "(ii)i"), SYM(trace_writes, "(ii)i"),
 };
 
-/* ---- loading ---- */
-
 static int runtime_up(const psp2i_api *api) {
-    static int state;                       /* 0 not yet, 1 up, -1 failed */
+    static int state;
     if (state) return state > 0;
     RuntimeInitArgs a;
     memset(&a, 0, sizeof a);
@@ -522,7 +477,6 @@ int plugins_wasm_init(const char *path, const psp2i_api *api, psp2i_plugin_info 
     w->mod = wasm_runtime_load(w->file, len, err, sizeof err);
     if (!w->mod) { api->log("not a usable WebAssembly module: %s", err); plugins_wasm_free(w); return -1; }
 
-    /* WASI files: the game's folder as /game, the memory stick as /ms. */
     snprintf(w->map[0], sizeof w->map[0], "/game::%s", api->game_dir);
     w->maps[w->nmaps++] = w->map[0];
     if (api->save_dir && api->save_dir[0] && is_dir(api->save_dir)) {
@@ -538,13 +492,13 @@ int plugins_wasm_init(const char *path, const psp2i_api *api, psp2i_plugin_info 
     w->f_init = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_init");
     w->f_hook = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_hook");
     w->f_event = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_event");
-    w->f_event3 = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_event3");   /* NULL in older plugins */
+    w->f_event3 = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_event3");
     if (!w->f_init || !w->f_hook || !w->f_event) {
         api->log("has no psp2i_wasm_init / _hook / _event (not built with psp2i_plugin.h?)");
         plugins_wasm_free(w);
         return -1;
     }
-    {   /* a second thread's shadow stack: as big as the module's own */
+    {
         WASMModuleInstance *m = (WASMModuleInstance *)w->inst;
         const uint32_t s = m->module->aux_stack_size;
         w->region = s < MIN_REGION ? MIN_REGION : s > MAX_REGION ? MAX_REGION : s;

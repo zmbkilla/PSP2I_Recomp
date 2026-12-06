@@ -1,14 +1,8 @@
-/* Window output through a D3D11 swap chain. See present.h.
- *
- * GDI's StretchDIBits scales on the CPU, on the game's thread: at 1080p and
- * above that costs milliseconds per frame, which 60 fps does not have to
- * spare. Here the frame (480x272) is uploaded once and a single triangle
- * scales it on the GPU. Nearest-texel sampling keeps the pixels sharp. */
+
 #include "present.h"
 
 void present_fit(int cw, int ch, int fw, int fh, int *x, int *y, int *w, int *h) {
     if (cw <= 0 || ch <= 0 || fw <= 0 || fh <= 0) { *x = *y = *w = *h = 0; return; }
-    /* cw/ch vs fw/fh without floats: wider window -> bars left and right. */
     if ((long long)cw * fh > (long long)ch * fw) {
         *h = ch;
         *w = (int)((long long)ch * fw / fh);
@@ -41,7 +35,6 @@ static ID3D11SamplerState       *g_smp;
 static ID3D11RasterizerState    *g_rs;
 static int g_tex_w, g_tex_h, g_buf_w, g_buf_h, g_resize, g_ok;
 
-/* One triangle covering the viewport; the viewport is the letterboxed rect. */
 static const char BLIT_SRC[] =
     "Texture2D t : register(t0);\n"
     "SamplerState s : register(s0);\n"
@@ -85,7 +78,7 @@ static int make_texture(int w, int h) {
     D3D11_TEXTURE2D_DESC d;
     memset(&d, 0, sizeof d);
     d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1;
-    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;   /* 0xAARRGGBB little-endian = B, G, R, A */
+    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DYNAMIC;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &d, NULL, &g_tex))) return -1;
@@ -112,15 +105,15 @@ int present_init(HWND wnd) {
     }
     DXGI_SWAP_CHAIN_DESC sd;
     memset(&sd, 0, sizeof sd);
-    sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;   /* width/height 0: the window's client size */
+    sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = 2;
     sd.OutputWindow = wnd;
-    sd.Windowed = TRUE;                                  /* fullscreen is a borderless window */
-    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;       /* Windows 10 */
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     hr = IDXGIFactory_CreateSwapChain(fac, (IUnknown *)g_dev, &sd, &g_sc);
-    if (FAILED(hr)) {                                    /* older Windows */
+    if (FAILED(hr)) {
         sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD; sd.BufferCount = 1;
         hr = IDXGIFactory_CreateSwapChain(fac, (IUnknown *)g_dev, &sd, &g_sc);
     }
@@ -161,7 +154,7 @@ int present_frame(const uint32_t *px, int w, int h) {
     RECT rc;
     GetClientRect(g_wnd, &rc);
     const int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
-    if (cw <= 0 || ch <= 0) return 0;                    /* minimised */
+    if (cw <= 0 || ch <= 0) return 0;
     if (g_resize || cw != g_buf_w || ch != g_buf_h) {
         g_resize = 0;
         ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 0, NULL, NULL);
@@ -194,7 +187,6 @@ int present_frame(const uint32_t *px, int w, int h) {
     ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &g_srv);
     ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &g_smp);
     ID3D11DeviceContext_Draw(g_ctx, 3, 0);
-    /* No vsync wait here: the scheduler already paces frames to the vblank. */
     HRESULT hr = IDXGISwapChain_Present(g_sc, 0, 0);
     if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) {
         fprintf(stderr, "present: Present failed (0x%08lX); using GDI\n", (unsigned long)hr);

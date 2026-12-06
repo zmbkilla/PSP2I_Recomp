@@ -1,16 +1,3 @@
-# The "open website" page over the game window (host/web_overlay.cpp).
-#
-# The webview library (MIT, https://github.com/webview/webview) wraps each
-# system's own engine: WebView2 on Windows (the Edge engine that comes with
-# Windows 10/11, loaded by webview's built-in loader, so nothing is shipped),
-# WebKitGTK on Linux, WebKit on macOS. It is one header, fetched here at
-# configure time together with Microsoft's WebView2.h (from the
-# Microsoft.Web.WebView2 NuGet package; BSD-style licence), both pinned by
-# SHA-256.
-#
-# psp2i_fetch_webview(<inc-out>) sets the directory holding webview/webview.h
-# and WebView2.h, or empties it when offline (the game then opens the page in
-# the default browser instead).
 
 set(PSP2I_WEBVIEW_VERSION 0.12.0)
 set(PSP2I_WEBVIEW2_VERSION 1.0.2903.40)

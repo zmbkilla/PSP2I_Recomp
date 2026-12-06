@@ -1,13 +1,4 @@
 @echo off
-rem Build the Android APK into FinalBuild\psp2i-android.apk (port\android\build_local.bat does the work;
-rem its header lists the tools it needs in PSP2I_ANDROID_TOOLS, default F:\psp2i-android-tools).
-rem
-rem   build_android.bat              compile with at most 2 game-code compiles at once
-rem   build_android.bat regen        regenerate port\gen from FinalBuild\EBOOT.BIN first
-rem   build_android.bat jobs 4       allow 4 compiles at once (each takes ~1-2 GB of memory:
-rem                                  keep it low while the game or anything big is running)
-rem
-rem Close the game first if memory is tight: a large -j ran this PC out of memory before.
 setlocal
 set "ROOT=%~dp0"
 cd /d "%ROOT%"

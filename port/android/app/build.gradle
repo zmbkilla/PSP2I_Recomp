@@ -1,10 +1,3 @@
-// PSP2i for Android: the runtime and the SDL3 host (port/host/sdl_main.c) as
-// libmain.so, SDL3 as libSDL3.so, the ATRAC decoder as libpsp2i_atrac.so.
-//
-// SDL3: the newest official release's source is fetched on the first build
-// into port/android/deps/SDL (its Java glue and its native library must come
-// from the same release); -PsdlDir=<path> uses another checkout instead.
-// ABIs: arm64-v8a by default; -Pabis=arm64-v8a,x86_64 adds the emulator's.
 
 plugins {
     id 'com.android.application'
@@ -12,7 +5,6 @@ plugins {
 
 def sdlDir = project.hasProperty('sdlDir') ? file(project.property('sdlDir')) : file("${rootDir}/deps/SDL")
 def abiList = (project.findProperty('abis') ?: 'arm64-v8a').toString().split(',').collect { it.trim() }
-// compiles at once (the game code's parts take ~1-2 GB each); -Ppsp2iJobs=2 while the PC is also playing
 def psp2iJobs = (project.findProperty('psp2iJobs') ?: '4').toString()
 
 tasks.register('fetchSdl') {
@@ -50,10 +42,9 @@ android {
         ndk { abiFilters.addAll(abiList) }
         externalNativeBuild {
             cmake {
-                // at most psp2iJobs compiles at once (default 4): the game code's parts take ~1-2 GB each
                 arguments "-DSDL_DIR=${sdlDir}", '-DANDROID_STL=c++_shared',
                           "-DCMAKE_JOB_POOLS=compile=${psp2iJobs}", '-DCMAKE_JOB_POOL_COMPILE=compile'
-                targets 'main', 'psp2i_atrac'          // not the recompiler or the standalone server
+                targets 'main', 'psp2i_atrac'
             }
         }
     }
@@ -74,12 +65,12 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug     // installable as built; sign with your own key to publish
+            signingConfig signingConfigs.debug
         }
     }
 
     lint {
-        checkReleaseBuilds false    // SDL's Java is not ours to lint; a release build must not stop on it
+        checkReleaseBuilds false
         abortOnError false
     }
 

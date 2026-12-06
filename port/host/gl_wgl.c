@@ -1,8 +1,4 @@
-/* OpenGL on Windows: a 3.3 core context through WGL, made current on a hidden
- * window at start (so the GE backend works headless too), then moved to the
- * game window for presenting. The only Windows-specific part of the OpenGL
- * renderer; another platform replaces this file (SDL_GL_CreateContext +
- * SDL_GL_GetProcAddress, EGL, GLX ...). */
+
 #ifdef _WIN32
 
 #define WIN32_LEAN_AND_MEAN
@@ -22,8 +18,7 @@
 
 typedef HGLRC (WINAPI *PFN_wglCreateContextAttribsARB)(HDC, HGLRC, const int *);
 typedef BOOL (WINAPI *PFN_wglSwapIntervalEXT)(int);
-/* opengl32.dll's own exports, loaded on demand: the exe does not import
- * OpenGL, so the D3D11 and software renderers never load it. */
+
 typedef HGLRC (WINAPI *PFN_wglCreateContext)(HDC);
 typedef BOOL  (WINAPI *PFN_wglDeleteContext)(HGLRC);
 typedef BOOL  (WINAPI *PFN_wglMakeCurrent)(HDC, HGLRC);
@@ -46,8 +41,7 @@ static PIXELFORMATDESCRIPTOR g_pfd;
 
 static void *get_proc(const char *name) {
     void *p = (void *)wglGetProcAddress(name);
-    /* wglGetProcAddress returns small sentinels for unsupported names, and
-     * NULL for the GL 1.1 entry points opengl32.dll exports directly. */
+
     if (p == NULL || p == (void *)1 || p == (void *)2 || p == (void *)3 || p == (void *)-1)
         p = (void *)GetProcAddress(g_gl32, name);
     return p;
@@ -103,7 +97,7 @@ int gl_platform_init(void) {
     const int missing = gl_load(get_proc);
     if (missing) { fprintf(stderr, "gl: %d entry points missing\n", missing); return -1; }
     PFN_wglSwapIntervalEXT swap = (PFN_wglSwapIntervalEXT)(void *)wglGetProcAddress("wglSwapIntervalEXT");
-    if (swap) swap(0);                                   /* the scheduler paces frames */
+    if (swap) swap(0);
     return 0;
 }
 
@@ -124,8 +118,6 @@ int gl_platform_attach(void *window) {
     return 0;
 }
 
-/* F12 (main.c take_dump): the next frames as shown in the window -- the 120
- * mode's blended frames too, at the window's size -- to <prefix>_N.ppm. */
 static int  g_shots;
 static char g_shot_prefix[700];
 void gl_platform_shot(const char *prefix, int frames) {
@@ -139,7 +131,7 @@ static void shot_now(void) {
     unsigned char *px = (unsigned char *)malloc((size_t)w * h * 4);
     if (!px) return;
     GLint pbo = 0;
-    glGetIntegerv(0x88ED, &pbo);                      /* GL_PIXEL_PACK_BUFFER_BINDING */
+    glGetIntegerv(0x88ED, &pbo);
     if (pbo) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -149,7 +141,7 @@ static void shot_now(void) {
     FILE *f = fopen(path, "wb");
     if (f) {
         fprintf(f, "P6\n%d %d\n255\n", w, h);
-        for (int y = h - 1; y >= 0; y--)                /* GL rows are bottom-up */
+        for (int y = h - 1; y >= 0; y--)
             for (int x = 0; x < w; x++) fwrite(px + ((size_t)y * w + x) * 4, 1, 3, f);
         fclose(f);
         fprintf(stderr, "dump: shown frame -> %s (%dx%d)\n", path, w, h);
@@ -162,7 +154,6 @@ void gl_platform_swap(void) {
     SwapBuffers(g_dc);
 }
 
-/* The context moves to the GE thread (main.c): off this thread, onto that one. */
 void gl_platform_release(void) { wglMakeCurrent(NULL, NULL); }
 int  gl_platform_bind(void) { return wglMakeCurrent(g_dc, g_rc) ? 0 : -1; }
 

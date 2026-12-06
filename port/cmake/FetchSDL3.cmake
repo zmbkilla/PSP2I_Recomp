@@ -1,17 +1,3 @@
-# SDL3.dll for controllers and sound, without a local prebuilt.
-#
-# host/input_sdl.c and host/audio_sdl.c load SDL3.dll at run time and declare
-# the few SDL3 functions they use themselves, so the build needs neither SDL
-# headers nor an import library -- only the DLL to ship, and any SDL 3.x works
-# (the SDL3 ABI is stable within the major version).
-#
-# psp2i_fetch_sdl3(<out-var>) sets <out-var> to an SDL3.dll path:
-#   1. PSP2I_SDL3_DLL, if set (a specific DLL you want to ship);
-#   2. else the newest official release (libsdl-org/SDL, SDL3-*-win32-x64.zip),
-#      fetched at configure time into the build tree and reused afterwards;
-#      PSP2I_SDL3_REFRESH=ON checks for a newer release on the next configure;
-#   3. offline: ../SDL3.dll if present, else empty (controllers and sound off,
-#      the game still runs).
 
 set(PSP2I_SDL3_DLL "" CACHE FILEPATH "SDL3.dll to ship; empty = fetch the newest official release")
 option(PSP2I_SDL3_REFRESH "Look for a newer SDL3 release at the next configure" OFF)
@@ -54,7 +40,7 @@ function(psp2i_fetch_sdl3 out)
         list(GET st 0 code)
         if(code EQUAL 0)
             file(REMOVE_RECURSE "${dir}/x")
-            file(ARCHIVE_EXTRACT INPUT "${dir}/sdl3.zip" DESTINATION "${dir}/x" TOUCH)   # TOUCH: some drives refuse the archive timestamps
+            file(ARCHIVE_EXTRACT INPUT "${dir}/sdl3.zip" DESTINATION "${dir}/x" TOUCH)
             file(GLOB_RECURSE found "${dir}/x/SDL3.dll")
             if(found)
                 list(GET found 0 f)
@@ -66,7 +52,7 @@ function(psp2i_fetch_sdl3 out)
             endif()
         endif()
     endif()
-    if(EXISTS "${dll}")                                  # a refresh that failed: keep the old one
+    if(EXISTS "${dll}")
         message(STATUS "SDL3: could not refresh; keeping the one fetched before")
         set(${out} "${dll}" PARENT_SCOPE)
     elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../SDL3.dll")

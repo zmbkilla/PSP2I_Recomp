@@ -1,35 +1,4 @@
-/* Direct3D 11 backend for the GE.
- *
- * The runtime (psprecomp/src/hle/gpu.c) does all vertex work and hands each
- * draw over as a screen-space triangle list plus decoded state; this file
- * rasterizes it on the GPU. The software rasterizer remains the reference
- * (`--renderer software`).
- *
- * ## Keeping VRAM coherent
- *
- * PSP games render into VRAM and then *read it back*: sampling an offscreen
- * buffer as a texture (glow and blur passes), displaying it, copying it with
- * block transfers, occasionally reading it from the CPU. So each colour buffer
- * the game draws to becomes a GPU render target keyed by (VRAM offset, stride,
- * format), seeded from emulated VRAM, and the two copies are reconciled:
- *
- *   - GPU -> VRAM ("readback") only for the rows drawn since the last sync, and
- *     only when something is about to read VRAM: the display (each flip), a
- *     block transfer, a texture that cannot be sampled from the GPU copy, or a
- *     software fallback draw. Reading back only drawn rows matters: the two
- *     framebuffers of a double-buffered game sit within 512 rows of each other.
- *   - VRAM -> GPU ("upload") when emulated VRAM changed behind the GPU's back:
- *     checked by hash on the first draw into a target each frame, and forced
- *     when the runtime reports a write (vram_written).
- *
- * ## Approximations (counted, see d3d11_report)
- *
- * Colour math runs in float rather than the GE's 8-bit integer math, so pixels
- * can differ by about one step. Blend factors with doubled alpha, an "absolute
- * difference" equation, two unrelated fixed colours, and partial per-bit write
- * masks have no D3D11 equivalent and are approximated. Depth buffers are not
- * read back to VRAM.
- */
+
 #ifdef _WIN32
 
 #define COBJMACROS
@@ -59,32 +28,32 @@ static ID3D11VertexShader  *g_vs;
 static ID3D11PixelShader   *g_ps;
 static ID3D11InputLayout   *g_layout;
 static ID3D11Buffer        *g_vb, *g_vcb, *g_pcb;
-static ID3D11VertexShader  *g_xvs;          /* GPU-side VRAM transfer between targets (xfer) */
+static ID3D11VertexShader  *g_xvs;
 static ID3D11PixelShader   *g_xps;
 static ID3D11Buffer        *g_xcb;
 static ID3D11RasterizerState *g_rs;
-static ID3D11RasterizerState *g_rs_cull_pos, *g_rs_cull_neg;   /* d3d_draw_tl: render.h cull 1 / 2 */
-static ID3D11VertexShader *g_tlvs;                               /* TL_SRC; NULL: the vertex work stays on the CPU */
+static ID3D11RasterizerState *g_rs_cull_pos, *g_rs_cull_neg;
+static ID3D11VertexShader *g_tlvs;
 static ID3D11Buffer *g_tlvb, *g_tlib, *g_tlcb;
 static ID3D11ShaderResourceView *g_tlsrv;
-static UINT g_tlvb_pos, g_tlib_pos;                              /* bytes */
+static UINT g_tlvb_pos, g_tlib_pos;
 static uint64_t n_tl_draws;
-#define TLVB_BYTES (16u << 20)                                    /* ring of game vertex bytes */
-#define TLIB_BYTES (8u << 20)                                     /* ring of 32-bit indices */
+#define TLVB_BYTES (16u << 20)
+#define TLIB_BYTES (8u << 20)
 static uint32_t g_vb_pos;
 
 typedef struct {
     int used;
-    uint32_t off, stride, w, h;          /* VRAM offset, pixels per row, texture size */
+    uint32_t off, stride, w, h;
     int fmt;
     ID3D11Texture2D *tex;
     ID3D11RenderTargetView *rtv;
     ID3D11ShaderResourceView *srv;
     ID3D11Texture2D *staging;
-    int dirty;                           /* GPU has rows newer than VRAM */
-    uint32_t dy0, dy1;                   /* bounds of the dirty rows */
-    uint64_t drow[8];                    /* the dirty rows themselves (h <= 512) */
-    uint32_t rows;                       /* rows in use (seeded/compared) */
+    int dirty;
+    uint32_t dy0, dy1;
+    uint64_t drow[8];
+    uint32_t rows;
     uint64_t synced_hash;
     uint64_t check_frame;
     uint64_t last_use;
@@ -109,17 +78,13 @@ typedef struct {
 static rt_entry    g_rt[MAX_RT];
 static depth_entry g_depth[MAX_DEPTH];
 static tex_entry   g_tex[MAX_TEX];
-static ID3D11Texture2D *g_scratch;       /* copy of a target sampled while drawn to */
+static ID3D11Texture2D *g_scratch;
 static ID3D11ShaderResourceView *g_scratch_srv;
 static uint32_t g_scratch_w, g_scratch_h;
 static uint64_t g_use;
 
 static uint64_t n_draws, n_tris, n_uploads, n_readbacks, n_tex_decodes, n_rt_tex, n_approx;
 
-/* ---- helpers ------------------------------------------------------------------- */
-
-/* The backend's own view of VRAM: raw, past psp_mem_ptr and its access hook
- * (which is this backend, below). */
 static uint8_t *vram(void) { return psp_mem.vram; }
 static uint64_t frame_no(void) { return psp_display_flips(); }
 
@@ -163,23 +128,6 @@ static int bpp_of(int fmt) { return fmt == 3 ? 4 : 2; }
 static int overlaps(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) { return a0 < b1 && b0 < a1; }
 static uint32_t rt_end(const rt_entry *t) { return t->off + t->rows * t->stride * (uint32_t)bpp_of(t->fmt); }
 
-/* ---- coherence on CPU access ----------------------------------------------------------
- *
- * Every CPU access to VRAM reaches d3d_cpu_access (psp_mem_set_vram_hook)
- * with the bytes it touches. Two page maps (4 KB pages) keep that cheap:
- *
- *   g_pg_dirty  a target may hold rows newer than VRAM in this page: read
- *               back the targets overlapping the access, then rebuild.
- *   g_pg_armed  a target was checked against VRAM (rt_check) since the CPU
- *               last touched this page: the CPU may now write it, so make
- *               the overlapping targets re-check (hash) before their next
- *               draw, and disarm.
- *
- * This replaces flushing all of VRAM and re-checking every target at each
- * GE sync (psp_gpu_cpu_sync), which stalled the pipeline at every
- * sceGeDrawSync -- once or more per frame -- whether or not the CPU then
- * looked at VRAM. Coherence is stricter than before (any access, not only
- * after a sync), and the cost is paid only by the accesses that need it. */
 #define PG_SHIFT 12
 #define NPG (VRAM_SIZE >> PG_SHIFT)
 static uint8_t g_pg_dirty[NPG], g_pg_armed[NPG];
@@ -192,8 +140,6 @@ static void pages_set(uint8_t *map, uint32_t a0, uint32_t a1) {
 
 static uint32_t row_addr(const rt_entry *t, uint32_t y) { return t->off + y * t->stride * (uint32_t)bpp_of(t->fmt); }
 
-/* Dirty rows: a bitmap, so that ownership of rows can move to another target
- * (rt_xfer) from anywhere in the range, plus its bounds for quick tests. */
 static int row_dirty(const rt_entry *t, uint32_t y) { return y < 512 && ((t->drow[y >> 6] >> (y & 63)) & 1); }
 
 static void rows_bounds(rt_entry *t) {
@@ -219,8 +165,6 @@ static void rows_clear(rt_entry *t, uint32_t y0, uint32_t y1) {
     rows_bounds(t);
 }
 
-/* ---- shaders ------------------------------------------------------------------- */
-
 static const char *SHADER_SRC =
 "cbuffer V : register(b0) { float4 vp; };\n"
 "struct VI { float4 p : POSITION; float2 uv : TEXCOORD0; float4 c : COLOR0; float f : TEXCOORD1; };\n"
@@ -237,7 +181,7 @@ static const char *SHADER_SRC =
 "Texture2D T : register(t0); SamplerState S : register(s0);\n"
 "float4 psmain(VO i) : SV_Target {\n"
 "  float4 c = i.c;\n"
-"  if (misc.x != 0) return c;\n"                       /* clear mode */
+"  if (misc.x != 0) return c;\n"
 "  if (tf.x != 0) {\n"
 "    float4 t = T.Sample(S, i.uv);\n"
 "    float3 rgb; float a = c.a;\n"
@@ -250,7 +194,7 @@ static const char *SHADER_SRC =
 "    if (tf.w) rgb *= 2.0;\n"
 "    c = float4(saturate(rgb), a);\n"
 "  }\n"
-"  if (misc.y != 0) c.rgb = lerp(fogc.rgb, c.rgb, saturate(i.f));\n"   /* fog: gpu.c fog_out */
+"  if (misc.y != 0) c.rgb = lerp(fogc.rgb, c.rgb, saturate(i.f));\n"
 "  if (at.x != 0) {\n"
 "    uint ai = ((uint)round(c.a * 255.0)) & at.w; uint r = at.z & at.w; bool ok;\n"
 "    uint fn = at.y;\n"
@@ -263,10 +207,6 @@ static const char *SHADER_SRC =
 "  return c;\n"
 "}\n";
 
-/* The vertex work of gpu.c's psp_gpu_prim for a transformed triangle draw
- * (render.h psp_gpu_tl), as gl_ge.c's TLVS_SRC: the game's vertex bytes as
- * 32-bit words (VB), decoded, skinned, transformed, lit and projected onto
- * the target; psmain colours it. Depth is clamped (DepthClipEnable FALSE). */
 static const char *TL_SRC =
 "cbuffer V : register(b0) { float4 vp; };\n"
 "cbuffer TL : register(b3) { float4 U[82]; int4 LI[4]; };\n"
@@ -385,16 +325,12 @@ static const char *TL_SRC =
 "               -(cl.y * U[37].y * s2.y) + cl.w * (1.0 - U[38].y * s2.y),\n"
 "               (cl.z * U[37].z + cl.w * U[38].z) * (1.0 / 65535.0), cl.w);\n"
 "  o.uv = t * vp.zw; o.c = col / 255.0;\n"
-"  o.f = saturate((U[81].x + q.z) * U[81].y);\n"   /* fog: gpu.c vertex_fog (q.z is the view-space z) */
+"  o.f = saturate((U[81].x + q.z) * U[81].y);\n"
 "  return o;\n"
 "}\n";
 
-/* The bytes of one render target (src) as another target's pixels (dst),
- * where the two cover the same VRAM in different layouts: exactly what
- * reading src back to VRAM and seeding dst from VRAM would produce
- * (pack16/expand16 below are the C ones), without the round trip. */
 static const char *XFER_SRC =
-"cbuffer X : register(b2) { uint4 dst; uint4 src; uint4 rng; };\n"   /* off, stride, fmt, bpp; ...; lo, hi */
+"cbuffer X : register(b2) { uint4 dst; uint4 src; uint4 rng; };\n"
 "Texture2D<float4> Y : register(t1);\n"
 "float4 vsx(uint id : SV_VertexID) : SV_Position {\n"
 "  float2 p = float2((id << 1) & 2, id & 2);\n"
@@ -456,8 +392,6 @@ static ID3DBlob *compile_src(const char *src, const char *entry, const char *tar
 }
 static ID3DBlob *compile(const char *entry, const char *target) { return compile_src(SHADER_SRC, entry, target); }
 
-/* ---- render targets ---------------------------------------------------------------- */
-
 static void rt_free(rt_entry *t) {
     if (t->srv) ID3D11ShaderResourceView_Release(t->srv);
     if (t->rtv) ID3D11RenderTargetView_Release(t->rtv);
@@ -466,9 +400,6 @@ static void rt_free(rt_entry *t) {
     memset(t, 0, sizeof *t);
 }
 
-/* Readbacks by what caused them (d3d11_report): 0 relayout, 1 evict,
- * 2 grow, 3 texture, 4 overlap, 5 sync (display, block transfer), 6 a CPU
- * access to the bytes (d3d_cpu_access). The caller sets g_rb_reason. */
 static uint64_t n_rb_reason[7];
 static int g_rb_reason;
 static void rt_readback_inner(rt_entry *t);
@@ -480,7 +411,6 @@ static void rt_readback(rt_entry *t) {
     rt_readback_inner(t);
 }
 
-/* Copy rows [y0, y1) of the target into emulated VRAM. */
 static void rt_readback_inner(rt_entry *t) {
     if (!t->dirty) return;
     uint8_t *v = vram();
@@ -499,7 +429,7 @@ static void rt_readback_inner(rt_entry *t) {
     if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)t->staging, 0, D3D11_MAP_READ, 0, &m))) return;
     const int bpp = bpp_of(t->fmt);
     for (uint32_t y = y0; y < y1; y++) {
-        if (!row_dirty(t, y)) continue;                 /* not ours: another target or VRAM has it */
+        if (!row_dirty(t, y)) continue;
         uint32_t o = t->off + y * t->stride * (uint32_t)bpp;
         if (o + t->stride * (uint32_t)bpp > VRAM_SIZE) break;
         const uint32_t *src = (const uint32_t *)((const uint8_t *)m.pData + (size_t)y * m.RowPitch);
@@ -516,14 +446,12 @@ static void rt_readback_inner(rt_entry *t) {
     uint32_t bytes = t->rows * t->stride * (uint32_t)bpp;
     if (t->off + bytes > VRAM_SIZE) bytes = VRAM_SIZE - t->off;
     t->synced_hash = hash_bytes(v + t->off, bytes);
-    /* Other targets over these bytes may hold an older copy: re-check. */
     for (int i = 0; i < MAX_RT; i++)
         if (g_rt[i].used && &g_rt[i] != t && overlaps(t->off, t->off + bytes, g_rt[i].off, rt_end(&g_rt[i])))
             g_rt[i].check_frame = (uint64_t)-1;
     n_readbacks++;
 }
 
-/* Seed rows [0, rows) of the target from emulated VRAM. */
 static void rt_upload(rt_entry *t) {
     uint8_t *v = vram();
     if (!v) return;
@@ -556,10 +484,6 @@ static void rt_upload(rt_entry *t) {
     n_uploads++;
 }
 
-/* A target is its VRAM offset AND layout: PSP2i uses its back buffer as a
- * 256-wide 32-bit bloom buffer and then as the 512-wide 16-bit frame, every
- * frame. Both stay resident; the bytes move between them on the GPU
- * (rt_xfer, from the overlap rule in d3d_draw). */
 static rt_entry *rt_find(uint32_t off, uint32_t stride, int fmt) {
     for (int i = 0; i < MAX_RT; i++)
         if (g_rt[i].used && g_rt[i].off == off && g_rt[i].stride == stride && g_rt[i].fmt == fmt) return &g_rt[i];
@@ -570,7 +494,7 @@ static rt_entry *rt_get(uint32_t off, uint32_t stride, int fmt, uint32_t rows) {
     rt_entry *t = rt_find(off, stride, fmt);
     if (!t) {
         for (int i = 0; i < MAX_RT && !t; i++) if (!g_rt[i].used) t = &g_rt[i];
-        if (!t) {                                       /* evict the least recently used */
+        if (!t) {
             t = &g_rt[0];
             for (int i = 1; i < MAX_RT; i++) if (g_rt[i].last_use < t->last_use) t = &g_rt[i];
             g_rb_reason = 1; rt_readback(t);
@@ -594,7 +518,7 @@ static rt_entry *rt_get(uint32_t off, uint32_t stride, int fmt, uint32_t rows) {
         rt_upload(t);
         t->check_frame = frame_no();
     }
-    if (rows > t->rows) {                               /* drawing further down than seeded */
+    if (rows > t->rows) {
         if (t->dirty) { g_rb_reason = 2; rt_readback(t); }
         t->rows = rows;
         rt_upload(t);
@@ -603,7 +527,6 @@ static rt_entry *rt_get(uint32_t off, uint32_t stride, int fmt, uint32_t rows) {
     return t;
 }
 
-/* On the first draw of a frame, pick up CPU writes to VRAM. */
 static void rt_check(rt_entry *t) {
     uint64_t f = frame_no();
     if (t->check_frame == f || t->dirty) return;
@@ -614,10 +537,6 @@ static void rt_check(rt_entry *t) {
     if (v && hash_bytes(v + t->off, bytes) != t->synced_hash) rt_upload(t);
     pages_set(g_pg_armed, t->off, t->off + bytes);
 }
-
-
-
-/* ---- depth buffers ------------------------------------------------------------------ */
 
 static depth_entry *depth_get(uint32_t off, uint32_t w, uint32_t h) {
     depth_entry *d = NULL;
@@ -646,12 +565,6 @@ static depth_entry *depth_get(uint32_t off, uint32_t w, uint32_t h) {
     return d;
 }
 
-/* ---- textures ------------------------------------------------------------------------ */
-
-/* key -> slot index, so a lookup costs the same with 5 or 512 textures
- * cached (the linear scan grew with play time as the cache filled). Open
- * addressing; slots hold index + 1, 0 = empty; rebuilt when an entry is
- * replaced (a miss with the cache full). */
 #define TEX_INDEX 2048
 static uint16_t g_tex_index[TEX_INDEX];
 
@@ -715,8 +628,6 @@ static tex_entry *tex_get(const psp_gpu_state *st) {
     return e;
 }
 
-/* ---- state objects (created on demand, cached by description) ------------------------ */
-
 typedef struct { uint64_t key; void *obj; } state_slot;
 static state_slot g_blend[256], g_dss[64], g_samp[16];
 
@@ -726,10 +637,9 @@ static void *cache_find(state_slot *c, int n, uint64_t key) {
 }
 static void cache_put(state_slot *c, int n, uint64_t key, void *obj) {
     for (int i = 0; i < n; i++) if (!c[i].obj) { c[i].key = key; c[i].obj = obj; return; }
-    c[n - 1].key = key; c[n - 1].obj = obj;          /* full: replace the last (leaks one object) */
+    c[n - 1].key = key; c[n - 1].obj = obj;
 }
 
-/* A PSP blend factor as a D3D11 one. `fix` is that side's fixed colour. */
 static D3D11_BLEND map_factor(int f, int is_src, uint32_t fix, uint32_t *blend_factor, int *approx) {
     switch (f) {
     case 0:  return is_src ? D3D11_BLEND_DEST_COLOR : D3D11_BLEND_SRC_COLOR;
@@ -738,7 +648,7 @@ static D3D11_BLEND map_factor(int f, int is_src, uint32_t fix, uint32_t *blend_f
     case 3:  return D3D11_BLEND_INV_SRC_ALPHA;
     case 4:  return D3D11_BLEND_DEST_ALPHA;
     case 5:  return D3D11_BLEND_INV_DEST_ALPHA;
-    case 6:  *approx = 1; return D3D11_BLEND_SRC_ALPHA;       /* 2 x src alpha */
+    case 6:  *approx = 1; return D3D11_BLEND_SRC_ALPHA;
     case 7:  *approx = 1; return D3D11_BLEND_INV_SRC_ALPHA;
     case 8:  *approx = 1; return D3D11_BLEND_DEST_ALPHA;
     case 9:  *approx = 1; return D3D11_BLEND_INV_DEST_ALPHA;
@@ -769,7 +679,7 @@ static ID3D11BlendState *blend_state(const psp_gpu_state *st, float factor[4], i
         if (st->mask_a != 0xFF) wm |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
         if (st->mask_a != 0 && st->mask_a != 0xFF) *approx = 1;
     }
-    if (st->fb_fmt == 0) wm &= (uint8_t)~D3D11_COLOR_WRITE_ENABLE_ALPHA;   /* 565 has no alpha */
+    if (st->fb_fmt == 0) wm &= (uint8_t)~D3D11_COLOR_WRITE_ENABLE_ALPHA;
     b->RenderTargetWriteMask = wm;
     uint32_t bf = 0xFFFFFFFFu;
     if (st->blend && !st->clear) {
@@ -781,7 +691,7 @@ static ID3D11BlendState *blend_state(const psp_gpu_state *st, float factor[4], i
             D3D11_BLEND_OP_MIN, D3D11_BLEND_OP_MAX, D3D11_BLEND_OP_MAX };
         if (st->beq >= 5) *approx = 1;
         b->BlendOp = OPS[st->beq < 6 ? st->beq : 0];
-        b->SrcBlendAlpha = D3D11_BLEND_ONE;               /* the result keeps the source alpha */
+        b->SrcBlendAlpha = D3D11_BLEND_ONE;
         b->DestBlendAlpha = D3D11_BLEND_ZERO;
         b->BlendOpAlpha = D3D11_BLEND_OP_ADD;
     }
@@ -833,9 +743,6 @@ static ID3D11SamplerState *sampler(int linear, int cu, int cv) {
     return s;
 }
 
-/* ---- the draw ------------------------------------------------------------------------- */
-
-/* The view to sample for this draw's texture, and the texel-to-UV scale. */
 static int rt_resolve_copy(rt_entry *r);
 static int xfer_enabled(void);
 
@@ -845,11 +752,7 @@ static ID3D11ShaderResourceView *texture_view(const psp_gpu_state *st, rt_entry 
     if (in_vram) {
         static const int tbpp[11] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8 };
         uint32_t tend = toff + st->tex_bufw * st->tex_h * (uint32_t)tbpp[st->tex_psm > 10 ? 3 : st->tex_psm] / 8;
-        /* A target with exactly the texture's layout: bring it up to date
-         * from whichever targets own newer bytes, on the GPU and without
-         * moving ownership (rt_resolve_copy), then sample it -- instead of
-         * reading the owners back and decoding VRAM. Only when it then holds
-         * bytes newer than VRAM; otherwise VRAM is exact and decoded below. */
+
         if (xfer_enabled() && st->tex_psm <= 3 && !st->tex_swz) {
             rt_entry *r = rt_find(toff, st->tex_bufw, st->tex_psm);
             if (r && tend <= rt_end(r) && rt_resolve_copy(r)) {
@@ -876,12 +779,10 @@ static ID3D11ShaderResourceView *texture_view(const psp_gpu_state *st, rt_entry 
             if (!t->used || !overlaps(toff, tend, t->off, rt_end(t))) continue;
             const int same_fmt = st->tex_psm <= 3 && st->tex_psm == t->fmt && !st->tex_swz;
             if (t->dirty && t->off == toff && st->tex_bufw == t->stride && same_fmt) {
-                /* Render-to-texture: sample the GPU copy directly. */
                 n_rt_tex++;
                 scale[0] = 1.0f / (float)t->w;
                 scale[1] = 1.0f / (float)t->h;
                 if (t != target) return t->srv;
-                /* Sampled while being drawn to: sample a copy. */
                 if (!g_scratch || g_scratch_w != t->w || g_scratch_h != t->h) {
                     if (g_scratch_srv) ID3D11ShaderResourceView_Release(g_scratch_srv);
                     if (g_scratch) ID3D11Texture2D_Release(g_scratch);
@@ -895,8 +796,7 @@ static ID3D11ShaderResourceView *texture_view(const psp_gpu_state *st, rt_entry 
                 ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_scratch, (ID3D11Resource *)t->tex);
                 return g_scratch_srv;
             }
-            /* Read in another shape: make VRAM current and decode normally --
-             * if this target's newer rows are in the texture at all. */
+
             if (t->dirty && overlaps(toff, tend, row_addr(t, t->dy0), row_addr(t, t->dy1))) {
                 static int log = -1, logged;
                 if (log < 0) log = getenv("PSP2I_RB_LOG") != NULL;
@@ -914,7 +814,6 @@ static ID3D11ShaderResourceView *texture_view(const psp_gpu_state *st, rt_entry 
     return e ? e->srv : NULL;
 }
 
-/* PSP2I_DRAW_TRACE=FLIP: describe every draw of that frame (diagnostics). */
 static uint64_t g_trace_flip = (uint64_t)-1;
 static int trace_on(void) {
     static int init;
@@ -922,18 +821,6 @@ static int trace_on(void) {
     return frame_no() == g_trace_flip;
 }
 
-/* ---- moving bytes between overlapping targets on the GPU -------------------------------
- *
- * Invariant: for any VRAM byte, at most one target holds rows newer than VRAM
- * (dirty). Before drawing into t, every other target o whose dirty rows
- * overlap t gives those bytes to t: rt_xfer converts them into t's layout on
- * the GPU, t's dirty rows grow to cover them and o's shrink to exclude them.
- * That keeps every reader correct -- a readback (display, CPU access, block
- * transfer, eviction) only ever finds the newest bytes in exactly one place --
- * without the readback-and-reseed round trip, which stalled the pipeline
- * about three times per frame in PSP2i (bloom buffers inside the back buffer).
- * When the overlap cannot be split along row boundaries the old path is
- * used: read o back, then t re-reads VRAM. PSP2I_XFER=0 forces the old path. */
 static uint64_t n_xfer;
 
 static int xfer_enabled(void) {
@@ -944,18 +831,15 @@ static int xfer_enabled(void) {
 
 static uint32_t rt_rowbytes(const rt_entry *t) { return t->stride * (uint32_t)bpp_of(t->fmt); }
 
-/* Which of o's rows lie inside t's bytes: [*r0, *r1). Returns 0 if a dirty
- * row of o is only partly inside t, or the bytes do not fall on t's pixels
- * -- then the bytes go through VRAM instead. */
 static int xfer_rows(const rt_entry *o, const rt_entry *t, uint32_t *r0, uint32_t *r1) {
     const uint32_t ro = rt_rowbytes(o), oe = o->off + o->h * ro;
     const uint32_t lo = o->off > t->off ? o->off : t->off, e = rt_end(t), hi = oe < e ? oe : e;
     *r0 = *r1 = 0;
     if (lo >= hi) return 1;
-    uint32_t a = (lo - o->off) / ro, b = (hi - o->off + ro - 1) / ro;    /* rows touching t */
+    uint32_t a = (lo - o->off) / ro, b = (hi - o->off + ro - 1) / ro;
     if (b > o->h) b = o->h;
-    if ((lo - o->off) % ro && row_dirty(o, a)) return 0;                  /* partial first row */
-    if ((hi - o->off) % ro && row_dirty(o, b - 1)) return 0;              /* partial last row */
+    if ((lo - o->off) % ro && row_dirty(o, a)) return 0;
+    if ((hi - o->off) % ro && row_dirty(o, b - 1)) return 0;
     if ((lo - o->off) % ro) a++;
     if ((hi - o->off) % ro) b--;
     if (((row_addr(o, a) - t->off) % (uint32_t)bpp_of(t->fmt))) return 0;
@@ -963,9 +847,6 @@ static int xfer_rows(const rt_entry *o, const rt_entry *t, uint32_t *r0, uint32_
     return 1;
 }
 
-/* PSP2I_XFER_VERIFY: check every transfer against the CPU path (readback
- * then upload, computed here from both targets' pixels), and the ownership
- * invariant after every draw. Slow; for validation only. */
 static uint64_t n_xv_checked, n_xv_bad_px, n_xv_bad_xfers, n_xv_overlap;
 static int xverify(void) {
     static int on = -1;
@@ -991,7 +872,7 @@ static void xverify_xfer(rt_entry *t, rt_entry *o, uint32_t a, uint32_t b, uint3
     if (!bytes) return;
     D3D11_MAPPED_SUBRESOURCE m;
     if (!map_rows(o, a, b, &m)) { free(bytes); return; }
-    for (uint32_t y = a; y < b; y++) {                  /* what a readback of o stores */
+    for (uint32_t y = a; y < b; y++) {
         const uint32_t *src = (const uint32_t *)((const uint8_t *)m.pData + (size_t)y * m.RowPitch);
         uint8_t *dst = bytes + (row_addr(o, y) - i0);
         if (ob == 4) memcpy(dst, src, o->stride * 4u);
@@ -1000,7 +881,7 @@ static void xverify_xfer(rt_entry *t, rt_entry *o, uint32_t a, uint32_t b, uint3
     ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)o->staging, 0);
     if (!map_rows(t, y0, y1, &m)) { free(bytes); return; }
     uint64_t bad = 0;
-    for (uint32_t y = y0; y < y1; y++) {                /* what seeding t from those bytes gives */
+    for (uint32_t y = y0; y < y1; y++) {
         const uint32_t *row = (const uint32_t *)((const uint8_t *)m.pData + (size_t)y * m.RowPitch);
         for (uint32_t x = 0; x < t->stride; x++) {
             const uint32_t A = t->off + (y * t->stride + x) * tb;
@@ -1022,7 +903,6 @@ static void xverify_xfer(rt_entry *t, rt_entry *o, uint32_t a, uint32_t b, uint3
     }
 }
 
-/* No two targets may both hold newer-than-VRAM rows for the same bytes. */
 static void xverify_owners(void) {
     for (int i = 0; i < MAX_RT; i++) {
         const rt_entry *p = &g_rt[i];
@@ -1048,9 +928,6 @@ static void xverify_owners(void) {
     }
 }
 
-/* Copy o's dirty rows [a, b) (all inside t) into t, in t's layout. own: t
- * takes ownership of the rows (the caller clears them in o); otherwise t only
- * gets a fresh copy to sample, and o stays the owner. */
 static void rt_xfer(rt_entry *t, rt_entry *o, uint32_t a, uint32_t b, int own) {
     const uint32_t i0 = row_addr(o, a), i1 = row_addr(o, b);
     if (i0 >= i1) return;
@@ -1084,10 +961,6 @@ static void rt_xfer(rt_entry *t, rt_entry *o, uint32_t a, uint32_t b, int own) {
     n_xfer++;
 }
 
-/* Make r's pixels the newest bytes for its whole range, for sampling:
- * fallbacks through VRAM first, then r re-checks VRAM, then copies (not
- * ownership) of other targets' newer rows. Returns 1 if r then holds bytes
- * newer than VRAM (its own dirty rows or copies). */
 static int rt_resolve_copy(rt_entry *r) {
     const uint32_t r0 = r->off, r1 = rt_end(r);
     int flushed = 0, newer = r->dirty;
@@ -1117,8 +990,6 @@ static int rt_resolve_copy(rt_entry *r) {
     return newer;
 }
 
-/* The target a draw goes to, made current with VRAM and with the targets it
- * overlaps; its depth view and texture. NULL: not drawable here. */
 static rt_entry *draw_target(const psp_gpu_state *st, ID3D11DepthStencilView **dsvp, ID3D11ShaderResourceView **srvp,
                              float uvs[2]) {
     const uint32_t off = vram_off(st->fb_addr);
@@ -1126,21 +997,12 @@ static rt_entry *draw_target(const psp_gpu_state *st, ID3D11DepthStencilView **d
     if (rows > 512) rows = 512;
     rt_entry *t = rt_get(off, st->fb_stride, st->fb_fmt, rows);
     if (!t) return NULL;
-    /* Targets that share VRAM with this one at a different start or layout
-     * (PSP2i blurs its bloom in two 256-wide buffers that sit inside the
-     * 512-wide display buffer, which the final copy then overwrites). VRAM
-     * holds one truth, so at most one of an overlapping set may be ahead of
-     * it: flush any other dirty one before drawing here, take its bytes, and
-     * make the others re-read VRAM before their next draw. Without this a
-     * stale blur buffer was read back over the finished frame at display
-     * time, as a striped band. */
+
     {
-        /* t first matches VRAM where VRAM is the newest copy (rt_check);
-         * then the overlapping dirty bytes come over -- on the GPU when
-         * ownership splits cleanly (rt_xfer), else through VRAM. */
+
         const uint32_t t0 = t->off, t1 = rt_end(t);
         int flushed = 0;
-        for (int i = 0; i < MAX_RT; i++) {               /* pass 1: the fallbacks */
+        for (int i = 0; i < MAX_RT; i++) {
             rt_entry *o = &g_rt[i];
             if (!o->used || o == t || !o->dirty || !overlaps(t0, t1, o->off, rt_end(o))) continue;
             uint32_t a, b;
@@ -1149,13 +1011,13 @@ static rt_entry *draw_target(const psp_gpu_state *st, ID3D11DepthStencilView **d
         }
         if (flushed && !t->dirty) t->check_frame = (uint64_t)-1;
         rt_check(t);
-        for (int i = 0; i < MAX_RT; i++) {               /* pass 2: on the GPU */
+        for (int i = 0; i < MAX_RT; i++) {
             rt_entry *o = &g_rt[i];
             if (!o->used || o == t || !overlaps(t0, t1, o->off, rt_end(o))) continue;
             o->check_frame = (uint64_t)-1;
             uint32_t a, b;
             if (!o->dirty || !xfer_rows(o, t, &a, &b) || a >= b) continue;
-            for (uint32_t y = a; y < b; ) {               /* each run of dirty rows */
+            for (uint32_t y = a; y < b; ) {
                 if (!row_dirty(o, y)) { y++; continue; }
                 uint32_t z = y;
                 while (z < b && row_dirty(o, z)) z++;
@@ -1184,8 +1046,6 @@ static rt_entry *draw_target(const psp_gpu_state *st, ID3D11DepthStencilView **d
     return t;
 }
 
-/* Constants, blending, target, viewport, scissor, rasterizer, depth, and
- * the pixel stage with its texture. */
 static void draw_state(const psp_gpu_state *st, rt_entry *t, ID3D11DepthStencilView *dsv, ID3D11ShaderResourceView *srv,
                        const float uvs[2], ID3D11RasterizerState *rs) {
     vs_consts vc = { { (float)t->w, (float)t->h, uvs[0], uvs[1] } };
@@ -1222,7 +1082,6 @@ static void draw_state(const psp_gpu_state *st, rt_entry *t, ID3D11DepthStencilV
     ID3D11DeviceContext_PSSetShader(g_ctx, g_ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(g_ctx, 1, 1, &g_pcb);
     if (srv) {
-        /* 3D textures always filtered smoothly (as gl_ge.c); 2D keeps the game's choice */
         ID3D11SamplerState *ss = sampler(st->tex_linear || !st->through, st->tex_clamp_u, st->tex_clamp_v);
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &srv);
         ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &ss);
@@ -1230,7 +1089,7 @@ static void draw_state(const psp_gpu_state *st, rt_entry *t, ID3D11DepthStencilV
 }
 
 static void draw_done(const psp_gpu_state *st, rt_entry *t, ID3D11ShaderResourceView *srv, float ymin, float ymax) {
-    if (srv) {                                          /* unbind, so the view can become a target */
+    if (srv) {
         ID3D11ShaderResourceView *none = NULL;
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &none);
     }
@@ -1263,7 +1122,6 @@ static int d3d_draw(const psp_gpu_state *st, const psp_gpu_vertex *v, int nverts
     rt_entry *t = draw_target(st, &dsv, &srv, uvs);
     if (!t) return 1;
 
-    /* Vertices into the ring buffer. */
     UINT bytes = (UINT)nverts * (UINT)sizeof(psp_gpu_vertex);
     if (bytes > VB_BYTES) return 1;
     D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
@@ -1291,13 +1149,6 @@ static int d3d_draw(const psp_gpu_state *st, const psp_gpu_vertex *v, int nverts
     return 0;
 }
 
-/* A transformed triangle draw with the vertex work in TL_SRC (render.h
- * psp_gpu_tl): the game's vertex bytes into their ring (a default-usage
- * buffer: a dynamic one with a shader view cannot be appended to without
- * discarding it on feature level 11.0), the triangle list into the index
- * ring, the GE state as constants, culling by the rasterizer. Where the
- * triangles land is not known here, so the whole scissor counts as
- * written. */
 static int d3d_draw_tl(const psp_gpu_state *st, const psp_gpu_tl *tl) {
     if (!g_tlvs || tl->nidx <= 0) return 1;
     const UINT vb = tl->vbytes, ib = (UINT)tl->nidx * 4u;
@@ -1325,12 +1176,9 @@ static int d3d_draw_tl(const psp_gpu_state *st, const psp_gpu_tl *tl) {
     tl_consts tc;
     memcpy(tc.u, tl->u, sizeof tc.u);
     memcpy(tc.i, tl->i, sizeof tc.i);
-    tc.i[4 * PSP_TL_I_LAYOUT0 + 1] += (int32_t)vfirst;   /* the misalignment, plus where these bytes are in the ring */
+    tc.i[4 * PSP_TL_I_LAYOUT0 + 1] += (int32_t)vfirst;
     ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_tlcb, 0, NULL, &tc, 0, 0);
 
-    /* D3D's window y is PSP y; clockwise there -- positive signed area --
-     * is front for these states (FrontCounterClockwise FALSE): render.h's
-     * cull 1 drops front faces. */
     draw_state(st, t, dsv, srv, uvs, tl->cull == 1 ? g_rs_cull_pos : tl->cull == 2 ? g_rs_cull_neg : g_rs);
     ID3D11DeviceContext_IASetInputLayout(g_ctx, NULL);
     ID3D11DeviceContext_IASetPrimitiveTopology(g_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1369,7 +1217,7 @@ static void d3d_vram_written(uint32_t addr, uint32_t bytes) {
     uint32_t a0 = vram_off(addr), a1 = a0 + bytes;
     for (int i = 0; i < MAX_RT; i++)
         if (g_rt[i].used && overlaps(a0, a1, g_rt[i].off, rt_end(&g_rt[i])))
-            g_rt[i].check_frame = (uint64_t)-1;          /* re-hash on the next draw */
+            g_rt[i].check_frame = (uint64_t)-1;
 }
 
 static void d3d_cpu_access(uint32_t off, uint32_t size) {
@@ -1379,13 +1227,13 @@ static void d3d_cpu_access(uint32_t off, uint32_t size) {
     int dirty = 0, armed = 0;
     for (uint32_t p = p0; p <= p1; p++) { dirty |= g_pg_dirty[p]; armed |= g_pg_armed[p]; }
     if (!dirty && !armed) return;
-    const uint32_t q0 = p0 << PG_SHIFT, q1 = (p1 + 1) << PG_SHIFT;    /* the pages, as bytes */
+    const uint32_t q0 = p0 << PG_SHIFT, q1 = (p1 + 1) << PG_SHIFT;
     if (dirty) {
         for (int i = 0; i < MAX_RT; i++)
             if (g_rt[i].used && g_rt[i].dirty && overlaps(a0, a1, g_rt[i].off, rt_end(&g_rt[i])))
                 { g_rb_reason = 6; rt_readback(&g_rt[i]); g_rt[i].check_frame = (uint64_t)-1; }
         memset(g_pg_dirty + p0, 0, p1 - p0 + 1);
-        for (int i = 0; i < MAX_RT; i++) {                /* others may share these pages */
+        for (int i = 0; i < MAX_RT; i++) {
             const rt_entry *t = &g_rt[i];
             if (!t->used || !t->dirty) continue;
             uint32_t d0 = row_addr(t, t->dy0), d1 = row_addr(t, t->dy1);
@@ -1397,9 +1245,9 @@ static void d3d_cpu_access(uint32_t off, uint32_t size) {
     if (armed) {
         for (int i = 0; i < MAX_RT; i++)
             if (g_rt[i].used && overlaps(a0, a1, g_rt[i].off, rt_end(&g_rt[i])))
-                g_rt[i].check_frame = (uint64_t)-1;      /* re-hash before the next draw */
+                g_rt[i].check_frame = (uint64_t)-1;
         memset(g_pg_armed + p0, 0, p1 - p0 + 1);
-        for (int i = 0; i < MAX_RT; i++) {                /* still-armed targets sharing these pages */
+        for (int i = 0; i < MAX_RT; i++) {
             const rt_entry *t = &g_rt[i];
             if (!t->used || t->check_frame == (uint64_t)-1) continue;
             uint32_t d0 = t->off, d1 = rt_end(t);
@@ -1410,18 +1258,6 @@ static void d3d_cpu_access(uint32_t off, uint32_t size) {
     }
 }
 
-/* ---- presenting without a stall --------------------------------------------------------
- *
- * The window shows the displayed framebuffer every vblank. Reading it back
- * synchronously (Map right after the copy) made the CPU wait for the GPU to
- * finish the whole frame, every frame. Instead, while the display target is
- * ahead of VRAM, each vblank queues a copy into one of PRESENT_RING staging
- * textures and shows the newest copy that the GPU has already finished
- * (Map with DO_NOT_WAIT): the picture is at most a vblank or two late, and
- * nobody waits. When VRAM is current (target clean, or none) the caller
- * reads VRAM as before -- through psp_mem_ptr, so it is exact. Pixels are
- * quantized to the framebuffer format exactly as a readback would store them,
- * so the window shows the same image either way. */
 #define PRESENT_RING 3
 static ID3D11Texture2D *g_present[PRESENT_RING];
 static uint32_t g_present_w[PRESENT_RING];
@@ -1434,7 +1270,7 @@ int d3d11_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
     if (!g_dev || (addr & 0x0F000000u) != 0x04000000u) return 0;
     rt_entry *t = rt_find(vram_off(addr), stride, fmt);
     const int ahead = t && t->dirty && t->stride == stride && t->fmt == fmt && t->w >= (uint32_t)w;
-    if (ahead) {                                       /* queue a copy of this frame */
+    if (ahead) {
         const int k = g_present_head;
         g_present_head = (g_present_head + 1) % PRESENT_RING;
         if (g_present[k] && g_present_w[k] != t->w) { ID3D11Texture2D_Release(g_present[k]); g_present[k] = NULL; }
@@ -1448,17 +1284,15 @@ int d3d11_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
         D3D11_BOX box = { 0, 0, 0, (UINT)w, (UINT)h, 1 };
         ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)g_present[k], 0, 0, 0, 0,
                                                   (ID3D11Resource *)t->tex, 0, &box);
-        ID3D11DeviceContext_Flush(g_ctx);              /* start it now, not at the next stall */
+        ID3D11DeviceContext_Flush(g_ctx);
         g_present_fmt[k] = fmt;
         g_present_pending[k] = 1;
         g_present_seq[k] = ++g_present_next;
     } else {
-        /* VRAM is current: drop queued copies (they are older) and say so. */
         for (int k = 0; k < PRESENT_RING; k++) g_present_pending[k] = 0;
         n_present_vram++;
         return 0;
     }
-    /* Show the newest finished copy, if any; otherwise keep the last picture. */
     int shown = 2;
     for (int pass = 0; pass < PRESENT_RING; pass++) {
         int best = -1;
@@ -1466,19 +1300,16 @@ int d3d11_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
             if (g_present_pending[k] == 1 && (best < 0 || g_present_seq[k] > g_present_seq[best])) best = k;
         if (best < 0) break;
         D3D11_MAPPED_SUBRESOURCE m;
-        /* PSP2I_PRESENT_VERIFY: wait for the newest copy (for comparing with VRAM). */
         static int verify = -1;
         if (verify < 0) verify = getenv("PSP2I_PRESENT_VERIFY") != NULL;
         HRESULT hr = ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_present[best], 0, D3D11_MAP_READ,
                                              verify ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
         if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-            /* Not done: try the next older one (it was queued earlier). */
-            g_present_pending[best] = 2;              /* busy: try the next older one */
+            g_present_pending[best] = 2;
             continue;
         }
         if (FAILED(hr)) break;
-        /* Per channel: pack16 (what a readback would store) then grab_frame's
-         * expansion, which act on each channel separately -- so three lookups. */
+
         const int f = g_present_fmt[best];
         static uint32_t lut[4][3][256];
         static int lut_ready;
@@ -1508,7 +1339,6 @@ int d3d11_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
             }
         }
         ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_present[best], 0);
-        /* This copy and every older one are done with. */
         const uint64_t s = g_present_seq[best];
         for (int k = 0; k < PRESENT_RING; k++) if (g_present_pending[k] && g_present_seq[k] <= s) g_present_pending[k] = 0;
         shown = 1;
@@ -1522,8 +1352,6 @@ int d3d11_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w,
 
 static psp_gpu_backend D3D11_BACKEND = { "d3d11", d3d_draw, d3d_sync_vram, d3d_vram_written, 1, NULL };
 
-/* The vertex work on the GPU (d3d_draw_tl): its shader, rings and states.
- * Without them it stays on the CPU. */
 static void tl_init(void) {
     ID3DBlob *vb = compile_src(TL_SRC, "vstl", "vs_4_0");
     if (!vb) { fprintf(stderr, "d3d11: the vertex work stays on the CPU\n"); return; }
@@ -1564,8 +1392,6 @@ static void tl_init(void) {
     fprintf(stderr, "d3d11: the vertex work of 3D draws runs on the GPU\n");
 }
 
-/* ---- setup ------------------------------------------------------------------------------ */
-
 int d3d11_init(void) {
     D3D_FEATURE_LEVEL fl;
     HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
@@ -1580,7 +1406,7 @@ int d3d11_init(void) {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
         { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,          0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0 },   /* fog */
+        { "TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,          0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0 },
     };
     ID3D11Device_CreateInputLayout(g_dev, il, 4, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), &g_layout);
     ID3D10Blob_Release(vsb);
@@ -1611,7 +1437,7 @@ int d3d11_init(void) {
 
     D3D11_RASTERIZER_DESC rd;
     memset(&rd, 0, sizeof rd);
-    rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE;  /* culling is done before submission */
+    rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE;
     rd.ScissorEnable = TRUE; rd.DepthClipEnable = FALSE;
     ID3D11Device_CreateRasterizerState(g_dev, &rd, &g_rs);
 

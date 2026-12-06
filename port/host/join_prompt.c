@@ -1,4 +1,3 @@
-/* The ad hoc prompt (join_prompt.h). */
 #include "join_prompt.h"
 
 #include <stdio.h>
@@ -11,7 +10,7 @@
 
 static const char OSK[2][JP_OSK_ROWS][JP_OSK_COLS + 1] = {
     { "1234567890", "abcdefghij", "klmnopqrst", "uvwxyz-_.@" },
-    { "!#$%&*+=?~", "ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ()/:" },   /* Shift */
+    { "!#$%&*+=?~", "ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ()/:" },
 };
 
 static int shown(const join_prompt *p, int row) {
@@ -33,7 +32,7 @@ void jp_open(join_prompt *p, int host, const char *addr, int port) {
     snprintf(p->text[JP_ADDR], sizeof p->text[JP_ADDR], "%s", addr ? addr : "");
     if (port > 0) snprintf(p->text[JP_PORT], sizeof p->text[JP_PORT], "%d", port);
     p->sel = host || p->text[JP_ADDR][0] ? JP_OK : JP_ADDR;
-    p->prev = ~0u;                      /* buttons already held answer nothing */
+    p->prev = ~0u;
     p->prev_psp = ~0u;
     p->open = 1;
 }
@@ -99,9 +98,7 @@ int jp_update(join_prompt *p, uint32_t held, uint32_t latched, uint32_t psp) {
     const uint32_t ppress = psp & ~p->prev_psp;
     p->prev = held;
     p->prev_psp = psp;
-    /* Start counts as CONFIRM in the menu inputs, and the keyboard's Enter is
-     * Start (key_start=ENTER): here Start only closes the on-screen
-     * keyboard; Enter answers through jp_key ('\r'). */
+
     if (psp & P_START) press &= ~MI_CONFIRM;
 
     if (p->osk) {
@@ -163,7 +160,7 @@ void jp_draw(const join_prompt *p, menu_image *img) {
     if (!p->open) return;
     int nf = 0;
     for (int f = JP_ADDR; f <= JP_PASS; f++) nf += shown(p, f);
-    const int extra = p->mode == JP_PASSWORD ? 12 : 0;      /* the "wrong" / "needs a password" line */
+    const int extra = p->mode == JP_PASSWORD ? 12 : 0;
     const int bw = 6 * 50, bh = 64 + 14 * nf + extra + (p->osk ? 40 : 0);
     const int x = (img->w - bw) / 2, y = (img->h - bh) / 2;
     fill(img, x - 1, y - 1, bw + 2, bh + 2, 0xFF6080A0u);
@@ -199,7 +196,6 @@ void jp_draw(const join_prompt *p, menu_image *img) {
         ry += 14;
     }
 
-    /* the buttons */
     const char *ok = p->mode == JP_HOST ? "HOST" : p->mode == JP_JOIN ? "JOIN" : "OK";
     const int b1 = x + 8 + 6 * 14, b2 = b1 + 6 * 10;
     menu_text(img, b1, ry + 2, ok, p->sel == JP_OK ? YELLOW : WHITE);

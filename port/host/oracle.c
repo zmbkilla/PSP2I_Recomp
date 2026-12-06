@@ -1,28 +1,4 @@
-/* Differential oracle: an Allegrex interpreter, and a bisector that compares it
- * against the recompiled code.
- *
- * Static recompilation fails quietly -- a wrong value is usually plausible,
- * and surfaces far from its cause. The cure is a second, independent
- * execution of the same code to diff against. This interpreter shares only
- * the *decoder* with the recompiler (both call a_decode), not the emitter, so
- * a control-flow or lowering bug in the emitter shows up as a divergence.
- *
- * Use (trace builds only, where every label executes PSP_MARK):
- *
- *   psp2i --oracle 0x08DE0C40 ...
- *
- * When that function is next entered, the oracle snapshots CPU and memory,
- * runs the function to completion in both engines from the same snapshot, and
- * compares the results. If they differ it binary-searches the number of
- * labels executed to find the first block after which register state
- * differs, prints both register files there, then restores the snapshot so
- * the game continues exactly as if nothing had happened.
- *
- * Scope: the integer ISA, Allegrex extensions, COP1 moves/loads/stores and
- * the control flow. Anything else (the VFPU, FPU arithmetic, firmware calls)
- * stops the interpreter with a message -- the oracle is for self-contained
- * routines such as decompressors, checksums and parsers.
- */
+
 
 #include <setjmp.h>
 #include <stdio.h>
@@ -41,14 +17,11 @@
 
 static uint32_t g_stub_lo, g_stub_hi;
 
-/* ---- the interpreter ------------------------------------------------------ */
-
 static char g_err[256];
 
 #define R(n) psp_cpu.r[n]
 static void wr(unsigned n, uint32_t v) { if (n) psp_cpu.r[n] = v; }
 
-/* Execute one non-control-flow instruction. Returns 0, or -1 if unsupported. */
 static int exec(const a_insn *in) {
     const uint32_t rs = R(in->rs), rt = R(in->rt);
     const uint32_t addr = rs + (uint32_t)in->imm;
@@ -148,10 +121,6 @@ static int branch_taken(const a_insn *in) {
     }
 }
 
-/* Run from `entry` until it returns (to SENTINEL_RA) or until `stop_at`
- * labels have been executed. A label is any address in the dispatch table --
- * the same set the recompiled code marks. Returns 0 on return, 1 when
- * stopped, -1 on error (g_err). */
 static uint64_t g_interp_labels;
 static uint32_t g_interp_stop_pc;
 
@@ -177,7 +146,6 @@ static int interp(uint32_t entry, uint64_t stop_at, uint64_t max_insns) {
             continue;
         }
 
-        /* Control transfer: decide before the delay slot runs. */
         int taken = 1;
         uint32_t target = in.target;
         if (in.is_branch) {
@@ -188,7 +156,7 @@ static int interp(uint32_t entry, uint64_t stop_at, uint64_t max_insns) {
         }
         if (in.is_call) wr(in.op == A_JALR ? in.rd : 31, pc + 8);
 
-        if (in.is_likely && !taken) { pc += 8; continue; }   /* slot nullified */
+        if (in.is_likely && !taken) { pc += 8; continue; }
 
         a_insn slot;
         a_decode(psp_read32(pc + 4), pc + 4, &slot);
@@ -199,8 +167,6 @@ static int interp(uint32_t entry, uint64_t stop_at, uint64_t max_insns) {
     snprintf(g_err, sizeof g_err, "instruction budget exhausted");
     return -1;
 }
-
-/* ---- snapshots ------------------------------------------------------------- */
 
 typedef struct {
     psp_cpu_state cpu;
@@ -226,8 +192,6 @@ static void snap_restore(const snapshot *s) {
     memcpy(psp_mem.scratch, s->scratch, PSP_SCRATCH_SIZE);
 }
 
-/* ---- the recompiled side, stoppable after N labels --------------------------- */
-
 static jmp_buf  g_stop_jb;
 static uint64_t g_rc_labels, g_rc_stop_at;
 static uint32_t g_rc_stop_pc;
@@ -238,12 +202,9 @@ static void count_mark(uint32_t addr) {
     if (++g_rc_labels == g_rc_stop_at) { g_rc_stop_pc = addr; longjmp(g_stop_jb, 1); }
 }
 
-/* A dispatch miss inside an oracle run must not end the process: it is a
- * result like any other (the recompiled code went somewhere unregistered). */
 static uint32_t g_rc_miss;
 static void oracle_miss(uint32_t addr) { g_rc_miss = addr; longjmp(g_stop_jb, 2); }
 
-/* 0 = returned, 1 = stopped, 2 = dispatch miss. */
 static int recompiled(uint32_t entry, uint64_t stop_at) {
     g_rc_labels = 0;
     g_rc_stop_at = stop_at;
@@ -258,11 +219,9 @@ static int recompiled(uint32_t entry, uint64_t stop_at) {
     return 0;
 }
 
-/* ---- comparison ------------------------------------------------------------- */
-
 static int same_regs(const psp_cpu_state *a, const psp_cpu_state *b) {
     for (int i = 1; i < 32; i++) {
-        if (i == PSP_REG_RA) continue;   /* the two engines link differently at the top */
+        if (i == PSP_REG_RA) continue;
         if (a->r[i] != b->r[i]) return 0;
     }
     return a->hi == b->hi && a->lo == b->lo;
@@ -293,14 +252,9 @@ static void print_mem_diff(const uint8_t *a, const uint8_t *b) {
     }
 }
 
-/* ---- one differential check ---------------------------------------------------- */
-
 static snapshot g_s0, g_a, g_b;
 static int g_snaps_ready;
 
-/* Check `addr` from the current state, then restore that state. Returns 0 on
- * a match, 1 on a mismatch (bisected and reported), -1 if the interpreter
- * could not run it to completion (firmware call, VFPU, no return). */
 static int check_function(uint32_t addr, int verbose, uint64_t budget) {
     if (!g_snaps_ready) { snap_alloc(&g_s0); snap_alloc(&g_a); snap_alloc(&g_b); g_snaps_ready = 1; }
     snap_take(&g_s0);
@@ -337,7 +291,6 @@ static int check_function(uint32_t addr, int verbose, uint64_t budget) {
         if (!regs_ok) print_diff(&g_a.cpu, &g_b.cpu);
         if (!mem_ok) print_mem_diff(g_a.ram, g_b.ram);
 
-        /* Bisect: the first N at which the state after N labels differs. */
         uint64_t lo = 1, hi = li < lr ? li : lr;
         if (hi == 0) hi = 1;
         while (lo < hi) {
@@ -382,8 +335,6 @@ static int check_function(uint32_t addr, int verbose, uint64_t budget) {
     return rc;
 }
 
-/* ---- hooks ---------------------------------------------------------------------- */
-
 static uint32_t g_oracle_addr;
 static int g_busy;
 
@@ -398,7 +349,6 @@ static void oracle_one(uint32_t addr) {
     g_busy = 0;
 }
 
-/* Sweep: every function, on its first call. */
 static uint8_t *g_seen;
 static uint32_t g_seen_lo = 0x08800000u, g_seen_words = 0x00800000u >> 2;
 static uint64_t g_n_match, g_n_mismatch, g_n_skip;
@@ -439,8 +389,6 @@ void oracle_report(FILE *out) {
             (unsigned long long)g_n_skip);
 }
 
-/* ---- memory dump at a function entry --------------------------------------------- */
-
 static uint32_t g_dump_addr;
 static char g_dump_path[512];
 
@@ -462,12 +410,6 @@ void dump_arm(uint32_t addr, const char *path) {
     psp_trace_watch_label(addr, dump_hook);
 }
 
-/* ---- arguments at a function entry ------------------------------------------------ */
-
-/* --args-from-flip ADDR FLIP: from display flip FLIP on, print the argument
- * registers, the return address and the 16 floats at $a0 each time ADDR is
- * entered (the first 24 times). For finding which caller hands a function a
- * bad matrix and what the matrix holds. */
 static uint32_t g_args_addr;
 static uint64_t g_args_flip;
 
@@ -507,8 +449,6 @@ void dump_on_bad_access(const char *path) {
     snprintf(g_bad_dump_path, sizeof g_bad_dump_path, "%s", path);
     psp_mem_set_first_bad_hook(bad_dump_hook);
 }
-
-/* ---- recent-label ring, printed at the first bad access ------------------------------ */
 
 #define RING 96
 static uint32_t g_ring[RING];

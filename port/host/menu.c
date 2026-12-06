@@ -1,4 +1,3 @@
-/* The port's settings menu and FPS counter. See menu.h. */
 
 #include "menu.h"
 
@@ -6,9 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- the menu --------------------------------------------------------------- */
-
-#define REPEAT_DELAY 20     /* updates (vblanks) before Up/Down auto-repeats */
+#define REPEAT_DELAY 20
 #define REPEAT_EVERY  6
 
 void menu_init(menu_state *m, int fps, int show_fps) {
@@ -16,13 +13,13 @@ void menu_init(menu_state *m, int fps, int show_fps) {
     m->fps = fps >= 120 ? 120 : fps == 60 || fps == FPS_60_EXPERIMENTAL ? 60 : 30;
     m->show_fps = show_fps != 0;
     m->res = RES_DEFAULT;
-    for (int k = 0; k < VOL_N; k++) m->vol[k] = VOL_STEPS;   /* 100% */
+    for (int k = 0; k < VOL_N; k++) m->vol[k] = VOL_STEPS;
     m->att = ATT_DEFAULT;
     m->touch_alpha = TOUCH_ALPHA_DEFAULT;
     m->rs_on = 1;
     m->gpu_vertex = 1;
     m->fps_fixes = 1;
-    menu_hide(m, MENU_TOUCH_COLOR);                /* the touch host shows them */
+    menu_hide(m, MENU_TOUCH_COLOR);
     menu_hide(m, MENU_TOUCH_ALPHA);
 }
 
@@ -68,7 +65,6 @@ int menu_res_parse(const char *s) {
     return -1;
 }
 
-
 const char *menu_ren_key(int r) { return r == REN_GL ? "opengl" : r == REN_SOFTWARE ? "software" : "d3d11"; }
 
 int menu_ren_parse(const char *s) {
@@ -113,12 +109,9 @@ void menu_set_rs_speed(menu_state *m, float speed) {
     m->rs_step = k < 0 ? 0 : k >= MENU_RS_STEPS ? MENU_RS_STEPS - 1 : k;
 }
 
-/* Change the selected value. dir: -1 Left, +1 Right, 0 Confirm. The two-way
- * values flip either way; the sensitivity steps down/up with Left/Right
- * (stopping at the ends) and Confirm cycles it. */
 static int change(menu_state *m, int dir) {
     switch (m->sel) {
-    case MENU_FRAME_RATE: {                     /* 30 -> 60 -> 120 (Left: the other way) */
+    case MENU_FRAME_RATE: {
         static const int ORDER[3] = { 30, 60, 120 };
         int k = 0;
         while (k < 2 && ORDER[k] != m->fps) k++;
@@ -168,7 +161,7 @@ static int change(menu_state *m, int dir) {
     case MENU_RESOLUTION:
         m->res = (m->res + (dir < 0 ? RES_MODES - 1 : 1)) % RES_MODES;
         return MFX_RES_CHANGED;
-    case MENU_DEADZONE: {                      /* Left/Right step and stop, Confirm cycles */
+    case MENU_DEADZONE: {
         const int old = m->deadzone;
         if (dir < 0)      { if (m->deadzone > 0) m->deadzone--; }
         else if (dir > 0) { if (m->deadzone < MENU_DZ_STEPS - 1) m->deadzone++; }
@@ -183,7 +176,7 @@ static int change(menu_state *m, int dir) {
         return m->rs_step != old ? MFX_RS_SPEED : 0;
     }
     default:
-        if (m->sel >= MENU_PLUGIN_FIRST && m->sel < MENU_PLUGINS_BACK) {   /* a plugin: the caller switches it */
+        if (m->sel >= MENU_PLUGIN_FIRST && m->sel < MENU_PLUGINS_BACK) {
             const int k = m->plugin_first + m->sel - MENU_PLUGIN_FIRST;
             if (k >= m->plugin_n) return 0;
             m->plugin_changed = k;
@@ -201,7 +194,6 @@ int menu_page_of(int item) {
          : item >= MENU_RS_ON ? MENU_PAGE_CONTROLS : MENU_PAGE_MAIN;
 }
 
-/* The item that opens a sub-page (where BACK returns to), and the page it is on. */
 static int page_item(int page) {
     return page == MENU_PAGE_TESTS ? MENU_TESTS : page == MENU_PAGE_GRAPHICS ? MENU_GRAPHICS
          : page == MENU_PAGE_MODS ? MENU_MODS : page == MENU_PAGE_PLUGINS ? MENU_PLUGINS
@@ -209,7 +201,6 @@ static int page_item(int page) {
 }
 static int parent_page(int page) { return page == MENU_PAGE_KEYS ? MENU_PAGE_CONTROLS : MENU_PAGE_MAIN; }
 
-/* The page an item opens, or -1. */
 static int opens_page(int item) {
     return item == MENU_CONTROLS ? MENU_PAGE_CONTROLS : item == MENU_TESTS ? MENU_PAGE_TESTS
          : item == MENU_GRAPHICS ? MENU_PAGE_GRAPHICS : item == MENU_MODS ? MENU_PAGE_MODS
@@ -224,19 +215,15 @@ static int is_back(int item) {
 
 static int is_plugin_row(int item) { return item >= MENU_PLUGIN_FIRST && item < MENU_PLUGINS_BACK; }
 
-/* The PLUGINS rows in use: a window of the list (one row saying there are
- * none when there are none). */
 static int plugin_rows(const menu_state *m) {
     return m->plugin_n <= 0 ? 1 : m->plugin_n < MENU_PLUGIN_ROWS ? m->plugin_n : MENU_PLUGIN_ROWS;
 }
 
-/* On the page shown, and not left out by this host. */
 static int shown(const menu_state *m, int item) {
     if (is_plugin_row(item) && item - MENU_PLUGIN_FIRST >= plugin_rows(m)) return 0;
     return !m->hidden[item] && menu_page_of(item) == m->page;
 }
 
-/* Show a page, with `sel` selected (-1: its first item). */
 static void go_page(menu_state *m, int page, int sel) {
     m->page = page;
     m->hold = 0;
@@ -255,18 +242,17 @@ int menu_update(menu_state *m, uint32_t held, uint32_t latched) {
         if (press & MI_TOGGLE) { m->open = 1; go_page(m, MENU_PAGE_MAIN, -1); fx |= MFX_OPENED; }
         return fx;
     }
-    if (m->key_wait) {                          /* waiting for a key (the caller's): Back cancels */
+    if (m->key_wait) {
         if (press & (MI_BACK | MI_TOGGLE)) m->key_wait = 0;
         return fx;
     }
     if (press & MI_TOGGLE) { m->open = 0; return fx | MFX_CLOSED; }
-    if (press & MI_BACK) {                      /* a sub-page backs out to the page it was opened from */
+    if (press & MI_BACK) {
         if (m->page != MENU_PAGE_MAIN) { go_page(m, parent_page(m->page), page_item(m->page)); return fx; }
         m->open = 0;
         return fx | MFX_CLOSED;
     }
 
-    /* Up/Down: once per press, then auto-repeat while held. */
     int step = 0;
     if (press & MI_UP) step = -1;
     else if (press & MI_DOWN) step = 1;
@@ -276,7 +262,7 @@ int menu_update(menu_state *m, uint32_t held, uint32_t latched) {
     } else {
         m->hold = 0;
     }
-    if (step && m->page == MENU_PAGE_PLUGINS && is_plugin_row(m->sel)) {   /* past the window's edge: the list scrolls */
+    if (step && m->page == MENU_PAGE_PLUGINS && is_plugin_row(m->sel)) {
         const int row = m->sel - MENU_PLUGIN_FIRST, rows = plugin_rows(m);
         if (step > 0 && row == rows - 1 && m->plugin_first + rows < m->plugin_n) { m->plugin_first++; step = 0; }
         else if (step < 0 && row == 0 && m->plugin_first > 0) { m->plugin_first--; step = 0; }
@@ -305,11 +291,9 @@ int menu_update(menu_state *m, uint32_t held, uint32_t latched) {
 
 uint32_t menu_filter_game(menu_state *m, uint32_t psp_buttons) {
     if (m->open) { m->game_mask = psp_buttons; return 0; }
-    m->game_mask &= psp_buttons;           /* released buttons are free again */
+    m->game_mask &= psp_buttons;
     return psp_buttons & ~m->game_mask;
 }
-
-/* ---- measured frame rate --------------------------------------------------- */
 
 void fps_meter_init(fps_meter *fm) {
     memset(fm, 0, sizeof *fm);
@@ -325,7 +309,6 @@ void fps_meter_sample(fps_meter *fm, uint64_t now_us, uint64_t flips) {
     if (now_us - fm->refreshed < FPS_METER_REFRESH_US) return;
     fm->refreshed = now_us;
 
-    /* The oldest sample still inside the window. */
     int oldest = (fm->head - 1 + FPS_METER_SAMPLES) % FPS_METER_SAMPLES;
     for (int k = 1; k < fm->n; k++) {
         const int i = (fm->head - 1 - k + 2 * FPS_METER_SAMPLES) % FPS_METER_SAMPLES;
@@ -338,8 +321,6 @@ void fps_meter_sample(fps_meter *fm, uint64_t now_us, uint64_t flips) {
 
 double fps_meter_value(const fps_meter *fm) { return fm->value; }
 
-/* ---- the font ---------------------------------------------------------------
- * 5x7, one byte per row, bit 4 = leftmost column. */
 static const struct { char c; uint8_t r[7]; } FONT[] = {
     { '0', { 0x0E,0x11,0x13,0x15,0x19,0x11,0x0E } }, { '1', { 0x04,0x0C,0x04,0x04,0x04,0x04,0x0E } },
     { '2', { 0x0E,0x11,0x01,0x02,0x04,0x08,0x1F } }, { '3', { 0x1F,0x02,0x04,0x02,0x01,0x11,0x0E } },
@@ -365,13 +346,11 @@ static const struct { char c; uint8_t r[7]; } FONT[] = {
     { '<', { 0x02,0x04,0x08,0x10,0x08,0x04,0x02 } }, { '>', { 0x08,0x04,0x02,0x01,0x02,0x04,0x08 } },
     { '=', { 0x00,0x00,0x1F,0x00,0x1F,0x00,0x00 } }, { '+', { 0x00,0x04,0x04,0x1F,0x04,0x04,0x00 } },
     { ',', { 0x00,0x00,0x00,0x00,0x0C,0x04,0x08 } }, { '%', { 0x18,0x19,0x02,0x04,0x08,0x13,0x03 } },
-    /* '*' and '_' (the text cursor): without them both drew as blanks. */
     { '*', { 0x00,0x04,0x15,0x0E,0x15,0x04,0x00 } }, { '_', { 0x00,0x00,0x00,0x00,0x00,0x00,0x1F } },
     { '@', { 0x0E,0x11,0x17,0x15,0x17,0x10,0x0E } }, { '!', { 0x04,0x04,0x04,0x04,0x04,0x00,0x04 } },
     { '?', { 0x0E,0x11,0x01,0x02,0x04,0x00,0x04 } }, { '#', { 0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A } },
     { '[', { 0x0E,0x08,0x08,0x08,0x08,0x08,0x0E } }, { ']', { 0x0E,0x02,0x02,0x02,0x02,0x02,0x0E } },
-    /* Lowercase, for text written that way; other text keeps drawing in
-     * capitals. */
+
     { 'a', { 0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F } }, { 'b', { 0x10,0x10,0x16,0x19,0x11,0x11,0x1E } },
     { 'c', { 0x00,0x00,0x0E,0x10,0x10,0x11,0x0E } }, { 'd', { 0x01,0x01,0x0D,0x13,0x11,0x11,0x0F } },
     { 'e', { 0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E } }, { 'f', { 0x06,0x09,0x08,0x1C,0x08,0x08,0x08 } },
@@ -414,14 +393,13 @@ void menu_text(menu_image *img, int x, int y, const char *s, uint32_t rgb) {
     }
 }
 
-/* Darken a rectangle to 1/4 brightness, so text over any scene stays legible. */
 static void shade(menu_image *img, int x, int y, int w, int h) {
     for (int j = y; j < y + h; j++) {
         if (j < 0 || j >= img->h) continue;
         for (int i = x; i < x + w; i++) {
             if (i < 0 || i >= img->w) continue;
             uint32_t *p = &img->px[j * img->w + i];
-            if (img->layer && !(*p >> 24)) *p = 0xC0000000u;   /* over the frame: 1/4 of it shows */
+            if (img->layer && !(*p >> 24)) *p = 0xC0000000u;
             else *p = 0xFF000000u | ((*p >> 2) & 0x003F3F3Fu);
         }
     }
@@ -437,8 +415,6 @@ static void frame(menu_image *img, int x, int y, int w, int h, uint32_t rgb) {
 #define YELLOW 0xFFD040u
 #define ORANGE 0xFF9040u
 
-/* The box: 261 pixels tall with 16 items shown, one row more or less per
- * item on the page; KEYBOARD (18 rows) leaves out the two frame-rate lines. */
 static int shown_items(const menu_state *m) {
     int n = 0;
     for (int i = 0; i < MENU_ITEMS; i++) n += shown(m, i);
@@ -446,9 +422,9 @@ static int shown_items(const menu_state *m) {
 }
 #define BOX_W 288
 #define ROW_H (CELL_H + 2)
-#define ROWS_Y (8 + CELL_H + 8)     /* the first item's row, from the box's top */
-#define VALUE_X 130                 /* the values' column, from the box's left */
-#define KEYS_SAVED (2 * CELL_H + 6)  /* the frame-rate lines KEYBOARD does without */
+#define ROWS_Y (8 + CELL_H + 8)
+#define VALUE_X 130
+#define KEYS_SAVED (2 * CELL_H + 6)
 
 void menu_box(const menu_state *m, int w, int h, int *x, int *y, int *bw, int *bh) {
     *bw = BOX_W;
@@ -457,17 +433,16 @@ void menu_box(const menu_state *m, int w, int h, int *x, int *y, int *bw, int *b
     *y = (h - *bh) / 2;
 }
 
-/* Items a tap activates (no step down / up). */
 static int is_editor(int item) {
     return item == MENU_KEYS_RESET || is_binding(item);
 }
 
 int menu_touch(menu_state *m, int w, int h, int x, int y) {
     if (!m->open) return 0;
-    if (m->key_wait) { m->key_wait = 0; return 0; }            /* a tap cancels the wait for a key */
+    if (m->key_wait) { m->key_wait = 0; return 0; }
     int x0, y0, bw, bh;
     menu_box(m, w, h, &x0, &y0, &bw, &bh);
-    if (x < x0 || x >= x0 + bw || y < y0 || y >= y0 + bh) {    /* outside: back a page, or close */
+    if (x < x0 || x >= x0 + bw || y < y0 || y >= y0 + bh) {
         if (m->page != MENU_PAGE_MAIN) { go_page(m, parent_page(m->page), page_item(m->page)); return 0; }
         m->open = 0;
         return MFX_CLOSED;
@@ -535,11 +510,11 @@ void menu_draw(const menu_state *m, menu_image *img, int game_fps, const char *h
     char vol[VOL_N][16], att[24];
     for (int k = 0; k < VOL_N; k++) snprintf(vol[k], sizeof vol[k], "< %d%% >", m->vol[k] * 10);
     snprintf(att, sizeof att, "%s", m->att == ATT_OFF ? "< OFF >" : "< ON >");
-    char ren[32];                                       /* the change applies at the next start */
+    char ren[32];
     snprintf(ren, sizeof ren, "< %s >%s", m->renderer == REN_GL ? "OPENGL" : "D3D11", m->renderer != m->renderer_now ? " RESTART" : "");
     char res[24];
     snprintf(res, sizeof res, "< %s >", menu_res_name(m->res));
-    char rsc[32];                                       /* the change applies at the next start */
+    char rsc[32];
     snprintf(rsc, sizeof rsc, "< %s >%s", menu_render_scale_name(m->render_scale),
              m->render_scale != m->render_scale_now ? " RESTART" : "");
     char rs[24];
@@ -558,7 +533,7 @@ void menu_draw(const menu_state *m, menu_image *img, int game_fps, const char *h
         const uint32_t col = i == m->key_wait ? ORANGE : i == m->sel ? YELLOW : WHITE;
         if (i == m->sel) menu_text(img, x0 + 10, y, ">", col);
         char pname[24];
-        const int pk = m->plugin_first + i - MENU_PLUGIN_FIRST;   /* the plugin a PLUGINS row shows */
+        const int pk = m->plugin_first + i - MENU_PLUGIN_FIRST;
         if (is_plugin_row(i)) snprintf(pname, sizeof pname, "%.18s", !m->plugin_n ? "NO PLUGINS" : m->plugin_label ? m->plugin_label(pk) : "?");
         menu_text(img, x0 + 22, y, is_plugin_row(i) ? pname : NAMES[i], col);
         const char *v = i == MENU_FRAME_RATE ? (m->fps == 120 ? (m->interp ? "< 120 FPS >" : "< 120 FPS EXPERIMENTAL >")
@@ -607,7 +582,6 @@ void menu_draw(const menu_state *m, menu_image *img, int game_fps, const char *h
         menu_text(img, x0 + 10, y, line, ORANGE);
     }
     y += CELL_H + 4;
-    /* the keys Circle and Cross are on (the bindings, as the caller named them) */
     const char *ck = m->key_name[KB_CIRCLE][0] ? m->key_name[KB_CIRCLE] : "X";
     const char *xk = m->key_name[KB_CROSS][0] ? m->key_name[KB_CROSS] : "Z";
     if (m->swap_oc) { const char *t = ck; ck = xk; xk = t; }

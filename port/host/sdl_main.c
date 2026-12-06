@@ -1,46 +1,4 @@
-/* PSP2i on Android (and other SDL3 platforms): the SDL3 host.
- *
- * The Windows host (main.c) is Win32 throughout; this one is SDL3 throughout
- * and carries only what playing needs:
- *
- *   - the window and an OpenGL ES 3.0 context (desktop GL 3.3 elsewhere),
- *     with the GE rendered on the GPU by gl_ge.c, the frame scaled to fit;
- *   - touch controls drawn over the picture (an analog stick, the D-pad, the
- *     face buttons, L/R, START/SELECT), hidden while a game controller is in
- *     use; controllers through SDL's gamepad API, the right stick turning the
- *     camera (camera.c);
- *   - sound: each PSP audio channel on its own SDL audio stream; ATRAC music
- *     through libpsp2i_atrac.so;
- *   - frame rate (framerate.c): 30 as the game ships, or 60.
- *
- * Files, on Android in the data folder the player chooses at the first start,
- * where any file manager and USB reach them (PSP2iActivity.dataFolder: asks
- * for storage access and the folder, and copies over what older versions kept
- * in Android/data/<package>/files or PSP2i/; quitting there closes the app);
- * elsewhere next to the executable or in $PSP2I_DATA:
- *
- *   the game           an ISO: on Android picked on first start (remembered),
- *                      elsewhere psp2i.ini iso=<path>; or the extracted files
- *                      in GameData/disc/ (PSP_GAME/...)
- *   GameData/flash/    the PSP fonts (on Android copied in from a folder the
- *                      user picks, once)
- *   EBOOT.BIN          optional: a decrypted EBOOT, when the disc's is encrypted
- *   GameData/ms/       the memory stick (saves), created on first save
- *   psp2i.ini          the settings menu's choices (written when one changes): fps=,
- *                      fps_counter=, right_stick=on/off, rs_speed=, volume_master= / _music= / _sfx= (0-100),
- *                      swap_circle_cross=on (keys X/Z and controllers; the touch buttons
- *                      keep their symbols), touch_color=, touch_opacity= (10-100); by
- *                      hand only: touch=off, iso=
- *   logs/psp2i_log.txt the log of the last run
- *
- * The settings menu (menu.c, as on Windows): the Back button, R3 or Guide on
- * a controller, the MENU touch button, or F1 on a desktop; items this host
- * cannot do are left out.
- *
- * Optional PSP2I_LIBAV supplies FFmpeg movie video on desktop builds.
- * Not provided: online and ad hoc play. Not here yet: movie video without that
- * backend (movies play black with sound), and save encryption (saves are written unencrypted, so
- * they do not move to and from a PSP or the Windows build). */
+
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -73,9 +31,9 @@
 #define SCREEN_H 272
 #define USER_PARTITION_TOP 0x0A000000u
 
-void psp_recomp_register(void);          /* the generated code (port/gen), or gen_stub.c */
+void psp_recomp_register(void);
 
-static char g_base[1024];                /* where the files live */
+static char g_base[1024];
 static SDL_Window *g_win;
 static SDL_GLContext g_gl;
 
@@ -83,8 +41,6 @@ static void fail(const char *msg) {
     fprintf(stderr, "psp2i: %s\n", msg);
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "PSP2i", msg, g_win);
 }
-
-/* ---- the game's ELF ------------------------------------------------------- */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -112,8 +68,6 @@ static uint8_t *read_file(const char *path, size_t *len) {
     return b;
 }
 
-/* Place the PT_LOAD segments; $gp and the name from .rodata.sceModuleInfo. */
-/* (The ELF's bytes are taken and freed.) -2 if it is not a decrypted ELF. */
 static int load_elf_buf(uint8_t *b, size_t len, module_info *mi) {
     const Elf32_Ehdr *eh = (const Elf32_Ehdr *)b;
     if (len < sizeof *eh || memcmp(eh->ident, "\x7F" "ELF", 4) != 0 || eh->machine != 8) { free(b); return -2; }
@@ -139,8 +93,6 @@ static int load_elf_buf(uint8_t *b, size_t len, module_info *mi) {
     return mi->gp ? 0 : -2;
 }
 
-/* ---- hooks the generated code calls ------------------------------------- */
-
 void psp_syscall(uint32_t id) {
     fprintf(stderr, "psp2i: raw syscall 0x%05X reached\n", id);
     psp_ret(SCE_KERNEL_ERROR_NOTIMPLEMENTED);
@@ -154,12 +106,10 @@ void psp_unimplemented(uint32_t addr, const char *what) {
     fprintf(stderr, "psp2i: untranslated instruction at 0x%08X: %s\n", addr, what ? what : "?");
 }
 
-/* ---- sound ---------------------------------------------------------------- */
-
 #define AUDIO_CHANNELS 8
 static SDL_AudioStream *g_stream[AUDIO_CHANNELS];
 
-static float g_master = 1.0f;            /* the menu's MASTER VOLUME, on every stream */
+static float g_master = 1.0f;
 
 static void audio_sink(int ch, const int16_t *pcm, uint32_t frames) {
     if (ch < 0 || ch >= AUDIO_CHANNELS) return;
@@ -170,12 +120,9 @@ static void audio_sink(int ch, const int16_t *pcm, uint32_t frames) {
         SDL_SetAudioStreamGain(g_stream[ch], g_master);
         SDL_ResumeAudioStreamDevice(g_stream[ch]);
     }
-    /* the runtime paces the game to real time; a long queue means a stall */
     if (SDL_GetAudioStreamQueued(g_stream[ch]) > 44100 * 4 / 4) SDL_ClearAudioStream(g_stream[ch]);
     SDL_PutAudioStreamData(g_stream[ch], pcm, (int)(frames * 4));
 }
-
-/* ---- input: touch controls and game controllers ---------------------------- */
 
 #define P_SELECT   0x0001u
 #define P_START    0x0008u
@@ -193,8 +140,8 @@ static void audio_sink(int ch, const int16_t *pcm, uint32_t frames) {
 enum { SH_DISC, SH_RING, SH_RECT };
 typedef struct {
     int      shape;
-    uint32_t bit;            /* 0: the analog stick */
-    float    cx, cy, rx, ry; /* pixels, from the top left */
+    uint32_t bit;
+    float    cx, cy, rx, ry;
     float    r, g, b;
 } control;
 
@@ -223,26 +170,27 @@ static void layout(int w, int h) {
     SET(C_R, SH_RECT, P_R, (float)w - 0.17f * u, 0.08f * u, 0.13f * u, 0.05f * u, 0.9f, 0.9f, 0.9f);
     SET(C_SELECT, SH_RECT, P_SELECT, (float)w * 0.5f - 0.1f * u, (float)h - 0.06f * u, 0.065f * u, 0.028f * u, 0.9f, 0.9f, 0.9f);
     SET(C_START,  SH_RECT, P_START,  (float)w * 0.5f + 0.1f * u, (float)h - 0.06f * u, 0.065f * u, 0.028f * u, 0.9f, 0.9f, 0.9f);
-    SET(C_MENU,   SH_RECT, 0,        (float)w * 0.5f, 0.05f * u, 0.07f * u, 0.03f * u, 0.9f, 0.9f, 0.9f);   /* the settings menu */
+    SET(C_MENU,   SH_RECT, 0,        (float)w * 0.5f, 0.05f * u, 0.07f * u, 0.03f * u, 0.9f, 0.9f, 0.9f);
     #undef SET
 }
 
 #define MAX_FINGERS 10
 static struct { SDL_FingerID id; float x, y; int used, stick, menu; } g_finger[MAX_FINGERS];
-static int g_touch_on = 1;               /* psp2i.ini touch=off hides them for good */
-static int g_fps_on = 1;                 /* psp2i.ini fps_counter=off hides the counter */
-static int g_swap_oc;                    /* psp2i.ini swap_circle_cross=on: Circle <-> Cross */
+static int g_touch_on = 1;
+static int g_fps_on = 1;
+static int g_ge_thread_ini = 1;
+static int g_swap_oc;
 static fps_meter g_fm;
-static int g_touch_shown = 1;            /* hidden while a controller is used */
+static int g_touch_shown = 1;
 static uint32_t g_touch_bits;
-static float g_knob_x, g_knob_y;         /* -1..1 */
-static menu_state g_menu;                /* the settings menu */
-static uint32_t g_menu_latched;          /* MI_TOGGLE from Back / F1 / the MENU button since the last vblank */
-static int g_menu_fx;                    /* MFX_* from taps on the open menu */
-static int g_vx, g_vy, g_vw, g_vh;       /* the picture's rectangle in the window */
+static float g_knob_x, g_knob_y;
+static menu_state g_menu;
+static uint32_t g_menu_latched;
+static int g_menu_fx;
+static int g_vx, g_vy, g_vw, g_vh;
 
 static int hit(const control *c, float x, float y) {
-    const float sx = c->rx * 1.35f, sy = c->ry * 1.35f;   /* generous: thumbs are wide */
+    const float sx = c->rx * 1.35f, sy = c->ry * 1.35f;
     if (c->shape == SH_RECT) return fabsf(x - c->cx) <= sx && fabsf(y - c->cy) <= sy;
     const float dx = (x - c->cx) / sx, dy = (y - c->cy) / sy;
     return dx * dx + dy * dy <= 1.0f;
@@ -260,9 +208,9 @@ static void touch_event(const SDL_TouchFingerEvent *e, int down, int up) {
         g_finger[i].id = e->fingerID;
         const control *s = &g_ctl[C_STICK];
         const float dx = (x - s->cx) / (s->rx * 1.6f), dy = (y - s->cy) / (s->ry * 1.6f);
-        g_finger[i].stick = dx * dx + dy * dy <= 1.0f;   /* this finger drives the stick until it lifts */
+        g_finger[i].stick = dx * dx + dy * dy <= 1.0f;
         g_finger[i].menu = 0;
-        if (g_menu.open) {                               /* a tap on the menu, in its 480x272 picture */
+        if (g_menu.open) {
             g_finger[i].stick = 0;
             g_finger[i].menu = 1;
             if (g_vw > 0 && g_vh > 0)
@@ -284,7 +232,7 @@ static void touch_state(uint8_t *ax, uint8_t *ay) {
     uint32_t bits = 0;
     float kx = 0.0f, ky = 0.0f;
     for (int i = 0; i < MAX_FINGERS; i++) {
-        if (!g_finger[i].used || g_finger[i].menu) continue;    /* a finger on the menu is not the game's */
+        if (!g_finger[i].used || g_finger[i].menu) continue;
         if (g_finger[i].stick) {
             const control *s = &g_ctl[C_STICK];
             kx = (g_finger[i].x - s->cx) / s->rx;
@@ -305,9 +253,8 @@ static void touch_state(uint8_t *ax, uint8_t *ay) {
 static SDL_Gamepad *g_pad[MAX_PADS];
 
 static uint8_t stick_byte(int16_t v) { return (uint8_t)((v + 32768) >> 8); }
-static int g_pad_toggle;                 /* R3 or Guide held on a controller: the settings menu */
+static int g_pad_toggle;
 
-/* Buttons and the left stick of every controller; the most deflected stick wins. */
 static uint32_t pad_state(uint8_t *ax, uint8_t *ay, uint8_t *rx, uint8_t *ry) {
     static const struct { SDL_GamepadButton b; uint32_t bit; } MAP[] = {
         { SDL_GAMEPAD_BUTTON_SOUTH, P_CROSS }, { SDL_GAMEPAD_BUTTON_EAST, P_CIRCLE },
@@ -325,7 +272,7 @@ static uint32_t pad_state(uint8_t *ax, uint8_t *ay, uint8_t *rx, uint8_t *ry) {
         static const struct { SDL_Scancode key; uint32_t bit; } keyboard[] = {
             {SDL_SCANCODE_UP, P_UP}, {SDL_SCANCODE_DOWN, P_DOWN},
             {SDL_SCANCODE_LEFT, P_LEFT}, {SDL_SCANCODE_RIGHT, P_RIGHT},
-            {SDL_SCANCODE_X, P_CIRCLE}, {SDL_SCANCODE_Z, P_CROSS},     /* as the Windows build */
+            {SDL_SCANCODE_X, P_CIRCLE}, {SDL_SCANCODE_Z, P_CROSS},
             {SDL_SCANCODE_A, P_SQUARE}, {SDL_SCANCODE_S, P_TRIANGLE},
             {SDL_SCANCODE_Q, P_L}, {SDL_SCANCODE_E, P_R},
             {SDL_SCANCODE_RETURN, P_START}, {SDL_SCANCODE_RSHIFT, P_SELECT}
@@ -336,7 +283,7 @@ static uint32_t pad_state(uint8_t *ax, uint8_t *ay, uint8_t *rx, uint8_t *ry) {
         *ay = 128 + 127 * (keys[SDL_SCANCODE_K] - keys[SDL_SCANCODE_I]);
     }
 #endif
-    int best = 6000, rbest = 6000;          /* a dead zone */
+    int best = 6000, rbest = 6000;
     for (int i = 0; i < MAX_PADS; i++) {
         SDL_Gamepad *p = g_pad[i];
         if (!p) continue;
@@ -350,7 +297,7 @@ static uint32_t pad_state(uint8_t *ax, uint8_t *ay, uint8_t *rx, uint8_t *ry) {
         if (SDL_GetGamepadButton(p, SDL_GAMEPAD_BUTTON_RIGHT_STICK) || SDL_GetGamepadButton(p, SDL_GAMEPAD_BUTTON_GUIDE))
             g_pad_toggle = 1;
     }
-    if (bits || best > 6000 || rbest > 6000) g_touch_shown = 0;   /* a controller is in use */
+    if (bits || best > 6000 || rbest > 6000) g_touch_shown = 0;
     if (g_swap_oc && ((bits & P_CIRCLE) != 0) != ((bits & P_CROSS) != 0)) bits ^= P_CIRCLE | P_CROSS;
     return bits;
 }
@@ -360,7 +307,7 @@ static void pump_events(void) {
     while (SDL_PollEvent(&e)) {
         switch (e.type) {
         case SDL_EVENT_QUIT: psp_request_exit(); break;
-        case SDL_EVENT_KEY_DOWN:                         /* Android's Back, or F1: the settings menu */
+        case SDL_EVENT_KEY_DOWN:
             if (!e.key.repeat && (e.key.key == SDLK_AC_BACK || e.key.key == SDLK_F1)) g_menu_latched |= MI_TOGGLE;
             break;
         case SDL_EVENT_FINGER_DOWN:   touch_event(&e.tfinger, 1, 0); break;
@@ -379,14 +326,12 @@ static void pump_events(void) {
     }
 }
 
-/* ---- drawing the touch controls ----------------------------------------------- */
-
 static GLuint g_oprog, g_ovao;
 static GLint u_rect, u_col, u_shape;
 
 static const char *OVS =
 GLSL_HEADER
-"uniform vec4 R;\n"                              /* NDC x0, y0, x1, y1 */
+"uniform vec4 R;\n"
 "out vec2 v_l;\n"
 "void main() {\n"
 "  int i = gl_VertexID;\n"
@@ -396,7 +341,7 @@ GLSL_HEADER
 "}\n";
 static const char *OFS =
 GLSL_HEADER
-"uniform vec4 C; uniform vec4 S;\n"              /* colour; shape, aspect, ring width */
+"uniform vec4 C; uniform vec4 S;\n"
 "in vec2 v_l; out vec4 o_c;\n"
 "void main() {\n"
 "  float a;\n"
@@ -416,22 +361,25 @@ static void draw_shape(int cw, int ch, int shape, float cx, float cy, float rx, 
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
-/* "FPS nn.n" (frames the game completed, on the host clock) in the corner of
- * the picture, in the settings menu's 5x7 font, scaled with the picture. */
-static void draw_fps(int x, int y, int vw, int cw, int ch) {
+enum { FPS_W = 64, FPS_H = 11 };
+static uint32_t g_fps_px[FPS_W * FPS_H];
+static int g_fps_made;
+static void fps_overlay_make(void) {
+    g_fps_made = g_fps_on;
     if (!g_fps_on) return;
     fps_meter_sample(&g_fm, SDL_GetTicksNS() / 1000u, psp_display_flips());
-    enum { W = 64, H = 11 };
-    static uint32_t px[W * H];
     char line[16];
     const double v = fps_meter_value(&g_fm);
     if (v < 0) snprintf(line, sizeof line, "FPS --.-");
     else       snprintf(line, sizeof line, "FPS %4.1f", v);
-    for (int i = 0; i < W * H; i++) px[i] = 0xFF000000u;
-    menu_image img = { px, W, H };
+    for (int i = 0; i < FPS_W * FPS_H; i++) g_fps_px[i] = 0xFF000000u;
+    menu_image img = { g_fps_px, FPS_W, FPS_H };
     menu_text(&img, 2, 2, line, 0xFFFFFF);
-    const int s = vw / 480 > 1 ? vw / 480 : 1;           /* whole multiples of the PSP's pixels */
-    gl_draw_overlay(px, W, H, x + s * 2, y + s * 2, W * s, H * s, cw, ch);
+}
+static void fps_overlay_draw(int x, int y, int vw, int cw, int ch) {
+    if (!g_fps_made) return;
+    const int s = vw / 480 > 1 ? vw / 480 : 1;
+    gl_draw_overlay(g_fps_px, FPS_W, FPS_H, x + s * 2, y + s * 2, FPS_W * s, FPS_H * s, cw, ch);
 }
 
 static void draw_controls(int cw, int ch) {
@@ -454,7 +402,6 @@ static void draw_controls(int cw, int ch) {
     glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
     glUseProgram(g_oprog);
     glBindVertexArray(g_ovao);
-    /* the menu's TOUCH COLOR (DEFAULT: each button its own) and TOUCH OPACITY */
     static const float PRESET[TOUCH_COLORS][3] = {
         { 0, 0, 0 }, { 1.0f, 1.0f, 1.0f }, { 0.0f, 0.0f, 0.0f }, { 1.0f, 0.85f, 0.1f }, { 0.2f, 0.9f, 1.0f }, { 1.0f, 0.4f, 0.75f } };
     const int pc = g_menu.touch_color > TOUCH_DEFAULT && g_menu.touch_color < TOUCH_COLORS ? g_menu.touch_color : TOUCH_DEFAULT;
@@ -471,15 +418,15 @@ static void draw_controls(int cw, int ch) {
     draw_shape(cw, ch, SH_DISC, s->cx + g_knob_x * s->rx * 0.6f, s->cy + g_knob_y * s->ry * 0.6f,
                s->rx * 0.45f, s->ry * 0.45f, kr, kg, kb, base * 1.4f > 1.0f ? 1.0f : base * 1.4f);
     glDisable(GL_BLEND);
-    gl_ge_state_reset();                                 /* the state set here is not in gl_ge.c's cache */
+    gl_ge_state_reset();
 }
 
-/* The settings menu over the picture: drawn at the PSP's 480x272 like on
- * Windows, and just its box scaled up with the picture (solid: the overlay is
- * not blended). */
-static void draw_menu(void) {
+static uint32_t g_menu_box[SCREEN_W * SCREEN_H];
+static int g_menu_bx, g_menu_by, g_menu_bw, g_menu_bh;
+static void menu_make(void) {
+    g_menu_bw = 0;
     if (!g_menu.open || g_vw <= 0) return;
-    static uint32_t px[SCREEN_W * SCREEN_H], box[SCREEN_W * SCREEN_H];
+    static uint32_t px[SCREEN_W * SCREEN_H];
     for (int i = 0; i < SCREEN_W * SCREEN_H; i++) px[i] = 0xFF000000u;
     menu_image img = { px, SCREEN_W, SCREEN_H };
 #ifdef SDL_PLATFORM_ANDROID
@@ -494,19 +441,18 @@ static void draw_menu(void) {
     if (bx + bw > SCREEN_W) bw = SCREEN_W - bx;
     if (by + bh > SCREEN_H) bh = SCREEN_H - by;
     if (bw <= 0 || bh <= 0) return;
-    for (int y = 0; y < bh; y++) memcpy(box + y * bw, px + (by + y) * SCREEN_W + bx, (size_t)bw * 4);
-    int cw = 0, ch = 0;
-    SDL_GetWindowSizeInPixels(g_win, &cw, &ch);
-    gl_draw_overlay(box, bw, bh, g_vx + bx * g_vw / SCREEN_W, g_vy + by * g_vh / SCREEN_H,
-                    bw * g_vw / SCREEN_W, bh * g_vh / SCREEN_H, cw, ch);
+    for (int y = 0; y < bh; y++) memcpy(g_menu_box + y * bw, px + (by + y) * SCREEN_W + bx, (size_t)bw * 4);
+    g_menu_bx = bx; g_menu_by = by; g_menu_bw = bw; g_menu_bh = bh;
+}
+static void menu_show(int vx, int vy, int vw, int vh, int cw, int ch) {
+    if (g_menu_bw <= 0) return;
+    gl_draw_overlay(g_menu_box, g_menu_bw, g_menu_bh, vx + g_menu_bx * vw / SCREEN_W, vy + g_menu_by * vh / SCREEN_H,
+                    g_menu_bw * vw / SCREEN_W, g_menu_bh * vh / SCREEN_H, cw, ch);
 }
 
-/* ---- the picture ---------------------------------------------------------------- */
-
-static uint32_t g_frame[SCREEN_W * SCREEN_H];    /* 0xAARRGGBB */
+static uint32_t g_frame[SCREEN_W * SCREEN_H];
 static int g_have_frame;
 
-/* The displayed framebuffer straight from VRAM (when it is current). */
 static int grab_frame(uint32_t addr, uint32_t stride, uint32_t fmt) {
     const int bpp = fmt == 3 ? 4 : 2;
     for (int y = 0; y < SCREEN_H; y++)
@@ -525,39 +471,79 @@ static int grab_frame(uint32_t addr, uint32_t stride, uint32_t fmt) {
     return 1;
 }
 
+static int g_ge_mt;
+static void ge_release_job(void *p) { (void)p; SDL_GL_MakeCurrent(g_win, NULL); }
+#ifdef SDL_PLATFORM_ANDROID
+static void ge_bind_job(void *p) {
+    (void)p;
+    if (!SDL_GL_MakeCurrent(g_win, g_gl)) fprintf(stderr, "gl: the GE thread could not take the context: %s\n", SDL_GetError());
+}
+static void ge_thread_init(void) { ge_bind_job(NULL); }
+
+static bool SDLCALL lifecycle_watch(void *user, SDL_Event *e) {
+    (void)user;
+    if (!g_ge_mt) return true;
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        psp_ge_call(ge_release_job, NULL, 1);
+        SDL_GL_MakeCurrent(g_win, g_gl);
+    } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        SDL_GLContext c = SDL_GL_GetCurrentContext();
+        if (c) g_gl = c;
+        SDL_GL_MakeCurrent(g_win, NULL);
+        psp_ge_call(ge_bind_job, NULL, 1);
+    }
+    return true;
+}
+#endif
+
+static struct { uint32_t addr, stride, fmt; int cw, ch, vw, vh; } g_pq;
+static volatile int g_pq_busy;
+
+static void present_gl(void) {
+    const uint32_t addr = g_pq.addr, stride = g_pq.stride, fmt = g_pq.fmt;
+    const int cw = g_pq.cw, ch = g_pq.ch, vw = g_pq.vw, vh = g_pq.vh, vx = (cw - vw) / 2, vy = (ch - vh) / 2;
+
+    if (!(addr && gl_ge_present_direct(addr, stride, (int)fmt, SCREEN_W, SCREEN_H, vx, vy, vw, vh, cw, ch))) {
+        const int p = addr ? gl_ge_present(addr, stride, (int)fmt, g_frame, SCREEN_W, SCREEN_H) : 0;
+        if (p == 1) g_have_frame = 1;
+        else if (p == 0 && addr) g_have_frame = grab_frame(addr, stride, fmt);
+        if (!g_have_frame) memset(g_frame, 0, sizeof g_frame);
+        gl_blit_frame(g_frame, SCREEN_W, SCREEN_H, vx, vy, vw, vh, cw, ch);
+    }
+    fps_overlay_draw(vx, vy, vw, cw, ch);
+    draw_controls(cw, ch);
+    menu_show(vx, vy, vw, vh, cw, ch);
+    SDL_GL_SwapWindow(g_win);
+}
+
+static void present_job(void *p) {
+    (void)p;
+    present_gl();
+    g_pq_busy = 0;
+}
+
 static void present(void) {
+    if (g_pq_busy) return;
     uint32_t addr, stride, fmt;
     psp_display_get(&addr, &stride, &fmt);
     int cw = 0, ch = 0;
     SDL_GetWindowSizeInPixels(g_win, &cw, &ch);
     if (cw <= 0 || ch <= 0) return;
     layout(cw, ch);
-    /* the largest 480:272 rectangle that fits, centred */
     int vw = cw, vh = cw * SCREEN_H / SCREEN_W;
     if (vh > ch) { vh = ch; vw = ch * SCREEN_W / SCREEN_H; }
-    /* the GPU's frame straight to the window when it is the current one (no
-     * readback and re-upload: that round trip dominated the frame on phones) */
-    if (!(addr && gl_ge_present_direct(addr, stride, (int)fmt, SCREEN_W, SCREEN_H,
-                                       (cw - vw) / 2, (ch - vh) / 2, vw, vh, cw, ch))) {
-        const int p = addr ? gl_ge_present(addr, stride, (int)fmt, g_frame, SCREEN_W, SCREEN_H) : 0;
-        if (p == 1) g_have_frame = 1;
-        else if (p == 0 && addr) g_have_frame = grab_frame(addr, stride, fmt);
-        if (!g_have_frame) memset(g_frame, 0, sizeof g_frame);
-        gl_blit_frame(g_frame, SCREEN_W, SCREEN_H, (cw - vw) / 2, (ch - vh) / 2, vw, vh, cw, ch);
-    }
     g_vx = (cw - vw) / 2; g_vy = (ch - vh) / 2; g_vw = vw; g_vh = vh;
-    draw_fps((cw - vw) / 2, (ch - vh) / 2, vw, cw, ch);
-    draw_controls(cw, ch);
-    draw_menu();
-    SDL_GL_SwapWindow(g_win);
+    fps_overlay_make();
+    menu_make();
+    g_pq.addr = addr; g_pq.stride = stride; g_pq.fmt = fmt;
+    g_pq.cw = cw; g_pq.ch = ch; g_pq.vw = vw; g_pq.vh = vh;
+    if (!g_ge_mt) { present_gl(); return; }
+    g_pq_busy = 1;
+    psp_ge_call(present_job, NULL, 0);
 }
 
-/* Once per vblank, on the scheduler's clock. */
 static void menu_apply(int fx);
 
-/* Diagnostics (log every 10 s): game frames a second, the share of time spent
- * presenting (drawing the frame to the screen and the swap: high = waiting
- * on the GPU), and the renderer's counters (gl_ge_report). */
 static uint64_t g_diag_t0, g_diag_present_ns, g_diag_vb, g_diag_flips0;
 static void diag_note(uint64_t present_ns) {
     const uint64_t now = SDL_GetTicksNS();
@@ -579,7 +565,7 @@ static void on_vblank(void) {
     pump_events();
     uint8_t ax = 128, ay = 128, rx = 128, ry = 128, tx, ty;
     const uint32_t pad = pad_state(&ax, &ay, &rx, &ry);
-    const uint8_t pax = ax, pay = ay;                    /* the controllers' stick, for the menu */
+    const uint8_t pax = ax, pay = ay;
     touch_state(&tx, &ty);
     if (tx != 128 || ty != 128) { ax = tx; ay = ty; }
     const uint32_t held = menu_inputs_from_psp(pad, pax, pay) | (g_pad_toggle ? MI_TOGGLE : 0);
@@ -589,15 +575,13 @@ static void on_vblank(void) {
     menu_apply(fx);
     const uint32_t game = menu_filter_game(&g_menu, pad | g_touch_bits);
     if (g_menu.open) { ax = ay = rx = ry = 128; }
-    if (!g_menu.rs_on) rx = ry = 128;                    /* CONTROLS > RIGHT STICK off: no camera */
+    if (!g_menu.rs_on) rx = ry = 128;
     psp_ctrl_set(game, ax, ay);
     camera_set_stick(rx, ry);
     const uint64_t p0 = SDL_GetTicksNS();
     present();
     diag_note(SDL_GetTicksNS() - p0);
 }
-
-/* ---- start-up ------------------------------------------------------------------ */
 
 static void *gl_get(const char *name) { return (void *)SDL_GL_GetProcAddress(name); }
 
@@ -610,7 +594,7 @@ static void find_base(void) {
 #ifdef SDL_PLATFORM_ANDROID
     char folder[1024];
     const char *p = env && *env ? env : android_data_folder(folder, sizeof folder) ? folder : NULL;
-    if (!p) { SDL_Quit(); exit(0); }            /* the player quit choosing the data folder: the app closes */
+    if (!p) { SDL_Quit(); exit(0); }
 #else
     const char *p = env && *env ? env : SDL_GetBasePath();
 #endif
@@ -619,13 +603,12 @@ static void find_base(void) {
     if (n > 1 && (g_base[n - 1] == '/' || g_base[n - 1] == '\\')) g_base[n - 1] = '\0';
 }
 
-static char g_iso_path[1024];            /* psp2i.ini iso= (desktop; Android asks) */
-static float g_rs_speed = 1.0f;          /* the menu's CONTROLS > SENSITIVITY */
-static int  g_rs_on = 1;                 /* CONTROLS > RIGHT STICK */
+static char g_iso_path[1024];
+static float g_rs_speed = 1.0f;
+static int  g_rs_on = 1;
 static int  g_vol[VOL_N] = { VOL_STEPS, VOL_STEPS, VOL_STEPS };
 static int  g_touch_color = TOUCH_DEFAULT, g_touch_alpha = TOUCH_ALPHA_DEFAULT;
 
-/* "0".."100" (percent) as tenths. */
 static int pct_step(const char *s) {
     const int v = (atoi(s) + 5) / 10;
     return v < 0 ? 0 : v > VOL_STEPS ? VOL_STEPS : v;
@@ -641,6 +624,7 @@ static int read_ini(int *fps) {
         if (!strncmp(line, "fps=", 4)) *fps = atoi(line + 4) >= 60 ? 60 : 30;
         else if (!strncmp(line, "touch=", 6)) g_touch_on = strncmp(line + 6, "off", 3) != 0;
         else if (!strncmp(line, "fps_counter=", 12)) g_fps_on = strncmp(line + 12, "off", 3) != 0;
+        else if (!strncmp(line, "ge_thread=", 10)) g_ge_thread_ini = strncmp(line + 10, "off", 3) != 0;
         else if (!strncmp(line, "swap_circle_cross=", 18)) g_swap_oc = !strncmp(line + 18, "on", 2);
         else if (!strncmp(line, "iso=", 4)) snprintf(g_iso_path, sizeof g_iso_path, "%s", line + 4);
         else if (!strncmp(line, "rs_speed=", 9)) g_rs_speed = (float)atof(line + 9);
@@ -660,12 +644,9 @@ static int read_ini(int *fps) {
 
 static int path_exists(const char *p) { return SDL_GetPathInfo(p, NULL); }
 
-/* network messages, into psp2i_log.txt */
-
 #ifdef SDL_PLATFORM_ANDROID
 #include <jni.h>
 
-/* PSP2iActivity's static helpers (they show Android's pickers and wait). */
 static jclass activity_class(JNIEnv **env) {
     *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();
@@ -675,8 +656,6 @@ static jclass activity_class(JNIEnv **env) {
     return c;
 }
 
-/* A file descriptor for the game's ISO, asking for it when `choose` is set
- * or none is remembered; -1 if the user declined. */
 static int android_open_iso(int choose) {
     JNIEnv *env;
     jclass c = activity_class(&env);
@@ -688,7 +667,6 @@ static int android_open_iso(int choose) {
     return fd;
 }
 
-/* Copy the PSP fonts (flash/) from a folder the user picks into the app. */
 static int android_copy_fonts(void) {
     JNIEnv *env;
     jclass c = activity_class(&env);
@@ -700,8 +678,6 @@ static int android_copy_fonts(void) {
     return ok;
 }
 
-/* PSP2iActivity.dataFolder(): the folder the player chose (asked for, with
- * storage access, the first time). 0 if the player quit instead. */
 static int android_data_folder(char *out, size_t cap) {
     JNIEnv *env;
     jclass c = activity_class(&env);
@@ -724,8 +700,6 @@ static int android_data_folder(char *out, size_t cap) {
 }
 #endif
 
-/* ---- the settings menu's choices ----------------------------------------------- */
-
 static void audio_apply(void) {
     g_master = (float)g_menu.vol[VOL_MASTER] / VOL_STEPS;
     for (int i = 0; i < AUDIO_CHANNELS; i++) if (g_stream[i]) SDL_SetAudioStreamGain(g_stream[i], g_master);
@@ -733,8 +707,6 @@ static void audio_apply(void) {
     psp_sas_set_gain((float)g_menu.vol[VOL_SFX] / VOL_STEPS);
 }
 
-/* psp2i.ini with the menu's keys rewritten; every other line (touch=, iso=,
- * comments) kept as it was -- except the old ad hoc keys, dropped. */
 static void write_ini(void) {
     static const char *const OURS[] = { "fps=", "fps_counter=", "right_stick=", "rs_speed=", "volume_master=", "volume_music=", "volume_sfx=",
                                         "swap_circle_cross=", "touch_color=", "touch_opacity=", "adhoc_mode=",
@@ -766,25 +738,19 @@ static void write_ini(void) {
     if (rename(tmp, path) != 0) fprintf(stderr, "menu: cannot replace %s\n", path);
 }
 
-/* Act on what menu_update / menu_touch changed; changes are saved at once. */
 static void menu_apply(int fx) {
     if (!fx) return;
     int save = 0;
     if (fx & MFX_FPS_CHANGED) { framerate_set(g_menu.fps); save = 1; }
     if (fx & MFX_SHOW_FPS) { g_fps_on = g_menu.show_fps; save = 1; }
     if (fx & MFX_RS_SPEED) { camera_set_speed(menu_rs_speed(&g_menu)); save = 1; }
-    if (fx & MFX_RS_ON) save = 1;                       /* on_vblank reads g_menu.rs_on */
+    if (fx & MFX_RS_ON) save = 1;
     if (fx & MFX_AUDIO) { audio_apply(); save = 1; }
     if (fx & MFX_SWAP_OC) { g_swap_oc = g_menu.swap_oc; save = 1; }
     if (fx & MFX_TOUCH) save = 1;
     if (save) write_ini();
 }
 
-/* Where the game comes from. With GameData/disc/ in the files folder: the
- * extracted files, as on Windows. Otherwise a disc image -- on Android the
- * ISO the user picks (remembered), elsewhere psp2i.ini iso=. A decrypted
- * EBOOT.BIN in the files folder overrides the disc's. Returns the EBOOT's
- * bytes (malloc'd) or NULL, having told the user why. */
 static uint8_t *find_game(const char *root, size_t *len) {
     char p[1300], msg[1600];
     snprintf(p, sizeof p, "%s/disc/PSP_GAME", root);
@@ -830,9 +796,6 @@ static uint8_t *find_game(const char *root, size_t *len) {
         return NULL;
     }
 
-    /* The PSP's fonts: GameData/flash/ (on Android, copied in once). They are
-     * optional: when the player skips the picker, GameData/flash/.no_fonts
-     * keeps it from asking again (delete that file to be asked once more). */
     snprintf(p, sizeof p, "%s/flash/font", root);
 #ifdef SDL_PLATFORM_ANDROID
     {
@@ -855,7 +818,7 @@ static uint8_t *find_game(const char *root, size_t *len) {
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
-    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");       /* Back must not quit the game mid-save */
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "psp2i: SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -864,12 +827,12 @@ int main(int argc, char **argv) {
     {
         char log[1100];
         snprintf(log, sizeof log, "%s/logs", g_base);
-        mkdir(log, 0777);                                       /* logs/, as on Windows */
+        mkdir(log, 0777);
         snprintf(log, sizeof log, "%s/logs/psp2i_log.txt", g_base);
         if (freopen(log, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
         if (freopen(log, "a", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
     }
-    fprintf(stderr, "psp2i: build \"rewrite (diagnostic)\"\n");
+    fprintf(stderr, "psp2i: build \"2026-12-06e android (GE thread)\"\n");
     fprintf(stderr, "psp2i: files in %s\n", g_base);
     int fps = 30;
     read_ini(&fps);
@@ -900,18 +863,30 @@ int main(int argc, char **argv) {
     g_gl = g_win ? SDL_GL_CreateContext(g_win) : NULL;
     if (!g_gl) { fprintf(stderr, "psp2i: no OpenGL context: %s\n", SDL_GetError()); fail("This device has no OpenGL ES 3.0."); return 1; }
     SDL_GL_MakeCurrent(g_win, g_gl);
-    SDL_GL_SetSwapInterval(0);                       /* the scheduler paces frames, not the swap */
+    SDL_GL_SetSwapInterval(0);
     if (gl_load(gl_get) != 0 || gl_ge_init() != 0) { fail("OpenGL ES 3.0 setup failed; see logs/psp2i_log.txt."); return 1; }
+#ifdef SDL_PLATFORM_ANDROID
+    if (g_ge_thread_ini) {
+        SDL_GL_MakeCurrent(g_win, NULL);
+        if (psp_ge_thread_start(ge_thread_init) == 0) {
+            g_ge_mt = 1;
+            SDL_AddEventWatch(lifecycle_watch, NULL);
+            fprintf(stderr, "gl: GE thread on (display lists and drawing beside the game's code)\n");
+        } else {
+            SDL_GL_MakeCurrent(g_win, g_gl);
+            fprintf(stderr, "gl: no GE thread; all on the game's thread\n");
+        }
+    } else fprintf(stderr, "gl: GE thread off (psp2i.ini ge_thread=off)\n");
+#endif
 
     char root[1100];
-    snprintf(root, sizeof root, "%s/GameData", g_base);    /* fonts (flash/), saves (ms/), extracted disc */
+    snprintf(root, sizeof root, "%s/GameData", g_base);
     if (psp_mem_init() != 0) { fail("Out of memory."); return 1; }
     psp_cpu_reset();
     size_t elf_len = 0;
     uint8_t *elf = find_game(root, &elf_len);
     if (!elf) return 1;
 #ifdef PSP2I_NO_GAME_CODE
-    /* The setup above still runs, so the game files can be checked with this build. */
     fail("The game files are set up and usable.\n\nThis build has no game code, though: generate port/gen "
          "from your own EBOOT.BIN and build the app yourself (see port/android/README.md).");
     return 1;
@@ -930,11 +905,10 @@ int main(int argc, char **argv) {
     if (h264_libav_init() != 0) fprintf(stderr, "video: FFmpeg H.264 unavailable; movies will be black\n");
 #endif
 #ifdef SDL_PLATFORM_ANDROID
-    h264_mediacodec_init();                                  /* the system's decoder: movie video */
+    h264_mediacodec_init();
 #endif
     framerate_init(fps);
     fps_meter_init(&g_fm);
-    /* the settings menu, with psp2i.ini's choices; what this host cannot do is left out */
     menu_init(&g_menu, fps, g_fps_on);
     {
         static const int HIDE[] = { MENU_RESOLUTION, MENU_RENDERER, MENU_ATTENUATION, MENU_FONT, MENU_TESTS, MENU_QUIT,
@@ -966,6 +940,7 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < AUDIO_CHANNELS; i++) if (g_stream[i]) SDL_DestroyAudioStream(g_stream[i]);
     for (int i = 0; i < MAX_PADS; i++) if (g_pad[i]) SDL_CloseGamepad(g_pad[i]);
+    if (g_ge_mt) { psp_ge_call(ge_release_job, NULL, 1); SDL_GL_MakeCurrent(g_win, g_gl); }
     SDL_GL_DestroyContext(g_gl);
     SDL_DestroyWindow(g_win);
     SDL_Quit();

@@ -1,53 +1,3 @@
-# PSP2i recomp setup: builds the game on this PC from your own disc image, so
-# nothing of the game is ever distributed.
-#
-#   1. checks this PC, takes your ISO and the version to build (-Target):
-#        windows   built here (this script)
-#        mac       built on a Mac with setup_recomp.sh
-#        android   not available from the setup yet
-#   2. checks the build tools and gets the missing ones (each skipped when present).
-#      Everything downloaded goes into <folder>\tools; nothing is installed into
-#      Windows, so deleting that folder removes all of it:
-#        Git        portable MinGit                       <folder>\tools\git
-#        C++        Microsoft's compiler and Windows SDK,  <folder>\tools\BuildTools
-#                   unpacked from Microsoft's own packages (used only when no
-#                   Visual Studio 2022 with C++ is installed)
-#        Ninja      portable (runs the portable compiler)  <folder>\tools\ninja
-#        CMake      portable zip                           <folder>\tools\cmake
-#   3. gets or updates the sources (the recomp repository and its submodules)
-#   4. takes PSP_GAME/SYSDIR/EBOOT.BIN out of YOUR ISO (only read, never changed)
-#      and checks it is the release the recomp supports (NPJH50332)
-#   5. generates the C code from that EBOOT and compiles the game
-#   6. puts the finished game in <folder>\Game, then offers to delete the build
-#      files and the tools it downloaded
-#
-# Layout: <folder>\source (the sources), <folder>\work (the EBOOT taken from the
-# ISO, outside the sources), <folder>\tools (tools this setup downloaded),
-# <folder>\Game (the game).
-#
-#   setup_recomp.ps1 -Iso FILE -Target windows [-Dest FOLDER] [-RepoUrl URL] [-Branch NAME]
-#                    [-NonInteractive] [-AcceptMsvcLicense] [-CleanBuild] [-DeleteTools]
-#
-# The ISO is required: give it with -Iso, or choose it when asked. Running the
-# setup again in the same folder updates the sources and rebuilds.
-#
-# -NonInteractive (for a front end): nothing is asked. -Iso and -Target must be
-# given; -Dest defaults to .\PSP2I_Recomp; each question takes its switch's
-# answer (absent = no): -AcceptMsvcLicense (Microsoft's licence for the compiler,
-# needed only when it is downloaded), -CleanBuild (delete the build files at the
-# end), -DeleteTools (delete the tools this setup downloaded).
-#
-# Progress on stdout, one line each, for a front end to follow:
-#   PSP2I STEP <n>/<total> <id> <text>   a step starts (ids: pc, iso, target, folder, tools, sources, recompiler, eboot, generate, compile, done)
-#   PSP2I TARGET <windows|mac|android>   the version being built
-#   PSP2I TOOL <name> <found|downloading|installed> <path>   (names: git, msvc, ninja, cmake)
-#   PSP2I ASK <id> <question>            interactive only: the console asks [y/N] next
-#   PSP2I ANSWER <id> <yes|no>           (ids: msvc-license, clean-build, delete-tools)
-#   PSP2I INFO <text>
-#   PSP2I WARN <text>
-#   PSP2I ERROR <text>                   the setup stopped (exit code 1)
-#   PSP2I DONE <game folder>             the game is built (exit code 0)
-# Lines without the prefix are the build tools' own output (git, CMake, the compiler).
 
 param(
     [string]$Iso = "",
@@ -73,7 +23,6 @@ function Step($n, $id, $msg) { [Console]::Out.WriteLine(""); Emit "STEP" "$n/$To
 function Warn($msg) { Emit "WARN" $msg }
 function Fail($msg) { Emit "ERROR" $msg; exit 1 }
 function Tool($name, $state, $path) { Emit "TOOL" "$name $state $path" }
-# A yes/no question: the switch's answer with -NonInteractive, else asked.
 function Ask($id, $q, $preset) {
     if ($NonInteractive) { $yes = [bool]$preset }
     else { Emit "ASK" "$id $q"; $yes = (Read-Host "$q [y/N]") -match '^[yY]' }
@@ -81,7 +30,6 @@ function Ask($id, $q, $preset) {
     return $yes
 }
 
-# Run a program; stop the setup if it fails.
 function Run($exe, [string[]]$argv, $what) {
     & $exe @argv
     if ($LASTEXITCODE -ne 0) { Fail "$what failed (exit code $LASTEXITCODE)." }
@@ -91,7 +39,6 @@ function FreeGB($path) {
     return (New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($path))).AvailableFreeSpace / 1GB
 }
 
-# The newest release asset of a GitHub repository whose name matches $pattern.
 function LatestAsset($repo, $pattern) {
     $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = $Agent }
     $a = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
@@ -106,7 +53,6 @@ function Download($url, $file) {
     finally { $ProgressPreference = $old }
 }
 
-# A zip unpacked into $dir (its single top folder, if it has one, taken off).
 function Unzip($zip, $dir) {
     $tmp = "$dir.unpack"
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
@@ -121,14 +67,10 @@ function Unzip($zip, $dir) {
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-# ---- 1. this PC -------------------------------------------------------------------
-
 Step 1 "pc" "Checking this PC"
 if ($env:OS -ne "Windows_NT") { Fail "this script runs on Windows; on a Mac use setup_recomp.sh." }
 if (-not [Environment]::Is64BitOperatingSystem) { Fail "the build needs 64-bit Windows." }
 Say "Windows, 64-bit."
-
-# ---- the disc image (required) -----------------------------------------------------
 
 Step 2 "iso" "Your disc image"
 if (-not $Iso -and -not $NonInteractive) {
@@ -148,8 +90,6 @@ if ([System.IO.Path]::GetExtension($Iso) -ne ".iso") { Fail "only .iso disc imag
 $Iso = (Resolve-Path -LiteralPath $Iso).Path
 Say "Disc image: $Iso"
 
-# ---- the version to build -----------------------------------------------------------
-
 Step 3 "target" "Which version to build"
 if (-not $Target -and -not $NonInteractive) {
     Say "1 = Windows (built on this PC)"
@@ -163,8 +103,6 @@ if ($Target -notin @("windows", "mac", "android")) { Fail "unknown version '$Tar
 Emit "TARGET" $Target
 if ($Target -eq "mac") { Fail "the Mac version is built on a Mac: run setup/setup_recomp.sh there (Apple's tools only run on macOS)." }
 if ($Target -eq "android") { Fail "the Android version is not available from the setup yet." }
-
-# ---- where to put it ----------------------------------------------------------------
 
 Step 4 "folder" "Where to set it up"
 if (-not $Dest) {
@@ -189,11 +127,8 @@ function Remembered($prefix) {
     return @(Get-Content $manifest | Where-Object { $_.StartsWith($prefix) })
 }
 
-# ---- 2. build tools (each skipped when already there) -------------------------------
-
 Step 5 "tools" "Checking the build tools"
 
-# Git: on PATH, else one this setup downloaded before, else portable MinGit.
 $git = $null
 $c = Get-Command git -ErrorAction SilentlyContinue
 if ($c) { $git = $c.Source; Tool "git" "found" $git }
@@ -209,8 +144,6 @@ else {
     Tool "git" "installed" $git
 }
 
-# The C++ compiler: an installed Visual Studio 2022 with the C++ tools, else the
-# portable one in tools\BuildTools (downloaded the first time).
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = $null
 if (Test-Path $vswhere) {
@@ -227,7 +160,6 @@ function JsonFile($file) {
 }
 function Field($d, $k) { if ($d -and $d.ContainsKey($k)) { return $d[$k] } return $null }
 
-# One of Microsoft's files, checked against the SHA-256 their package list gives.
 function Payload($pl, $file) {
     if (-not (Test-Path $file)) {
         New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
@@ -240,7 +172,6 @@ function Payload($pl, $file) {
     }
 }
 
-# A .vsix package: its Contents\ folder unpacked into $root.
 function UnpackVsix($file, $root) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $z = [System.IO.Compression.ZipFile]::OpenRead($file)
@@ -260,8 +191,6 @@ function GetPortableMsvc($root) {
     Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $root, $dl | Out-Null
 
-    # Microsoft's release channel lists the Build Tools (with their licence) and
-    # the package list every Visual Studio installer reads.
     Download "https://aka.ms/vs/17/release/channel" "$dl\channel.json"
     $items = Field (JsonFile "$dl\channel.json") "channelItems"
     $product = $items | Where-Object { (Field $_ "id") -eq "Microsoft.VisualStudio.Product.BuildTools" } | Select-Object -First 1
@@ -287,7 +216,6 @@ function GetPortableMsvc($root) {
         return $null
     }
 
-    # The newest compiler and the newest SDK in the list.
     $vcv = $pk.Keys | ForEach-Object { if ($_ -match '^Microsoft\.VC\.(\d+\.\d+\.\d+\.\d+)\.Tools\.HostX64\.TargetX64\.base$') { [version]$Matches[1] } } |
         Sort-Object -Descending | Select-Object -First 1
     if (-not $vcv) { Fail "Microsoft's package list has no x64 C++ compiler." }
@@ -297,7 +225,6 @@ function GetPortableMsvc($root) {
     if (-not $sdkBuild) { Fail "Microsoft's package list has no Windows SDK." }
     Say "Compiler $vcv, Windows SDK 10.0.$sdkBuild"
 
-    # The compiler: its tools, headers, libraries and the debug-info reader.
     $names = @("Microsoft.VC.$vcv.Tools.HostX64.TargetX64.base", "Microsoft.VC.$vcv.Tools.HostX64.TargetX64.Res.base",
                "Microsoft.VC.$vcv.CRT.Headers.base", "Microsoft.VC.$vcv.CRT.x64.Desktop.base", "Microsoft.VisualCpp.DIA.SDK")
     foreach ($n in $names) {
@@ -312,8 +239,6 @@ function GetPortableMsvc($root) {
         }
     }
 
-    # The Windows SDK: Microsoft's .msi installers, unpacked (msiexec /a: an
-    # administrative image into this folder; nothing is installed or registered).
     $sdk = Pkg $sdkIds[$sdkBuild]
     $sdkMsis = Pkg (@((Field $sdk "dependencies").Keys)[0])
     if (-not $sdkMsis) { Fail "Microsoft's package list lacks the Windows SDK's installers." }
@@ -347,7 +272,6 @@ function GetPortableMsvc($root) {
     Set-Content -LiteralPath $btDone -Value "msvc $vcv`r`nsdk 10.0.$sdkBuild"
 }
 
-# The portable compiler's environment (what Visual Studio's vcvars64.bat sets).
 function UsePortableMsvc($root) {
     $vc = (Get-ChildItem "$root\VC\Tools\MSVC" -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).FullName
     $kits = Join-Path $root "Windows Kits\10"
@@ -382,7 +306,6 @@ else {
     }
 }
 
-# Ninja (only for the portable compiler; Visual Studio builds through its own project files).
 $ninja = $null
 if ($msvc) {
     $c = Get-Command ninja -ErrorAction SilentlyContinue
@@ -400,7 +323,6 @@ if ($msvc) {
     }
 }
 
-# CMake: on PATH, Visual Studio's own, one this setup downloaded before, else the portable zip.
 $cmake = $null
 $c = Get-Command cmake -ErrorAction SilentlyContinue
 $bundled = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" } else { "" }
@@ -419,8 +341,6 @@ else {
     Tool "cmake" "installed" $cmake
 }
 
-# How CMake builds: Visual Studio's project files, or Ninja with the portable compiler
-# (multi-config, so the outputs land in the same Release\ folders).
 function Fwd($p) { return $p -replace '\\', '/' }
 if ($msvc) {
     $genName = "Ninja Multi-Config"
@@ -430,7 +350,6 @@ if ($msvc) {
     $genName = "Visual Studio 17 2022"
     $gen = @("-G", $genName, "-A", "x64")
 }
-# A build folder made with the other way is started again (CMake cannot switch).
 function FreshIfOtherGenerator($dir) {
     $cache = Join-Path $dir "CMakeCache.txt"
     if ((Test-Path $cache) -and -not (Select-String -LiteralPath $cache -SimpleMatch "CMAKE_GENERATOR:INTERNAL=$genName" -Quiet)) {
@@ -438,8 +357,6 @@ function FreshIfOtherGenerator($dir) {
         Remove-Item -Recurse -Force $dir
     }
 }
-
-# ---- 3. the sources -----------------------------------------------------------------
 
 Step 6 "sources" "Getting the sources"
 if (Test-Path (Join-Path $src ".git")) {
@@ -450,15 +367,12 @@ if (Test-Path (Join-Path $src ".git")) {
     if ($Branch) { $argv += @("--branch", $Branch) }
     Run $git ($argv + @($RepoUrl, $src)) "Cloning $RepoUrl"
 }
-# Submodules (psprecomp, psp2i_atrac): shallow if the server allows it, else in full.
 & $git -C $src submodule update --init --recursive --depth 1
 if ($LASTEXITCODE -ne 0) {
     Say "Shallow submodule fetch refused; fetching them in full."
     Run $git @("-C", $src, "submodule", "update", "--init", "--recursive") "Getting the submodules"
 }
 $env:TEMP = $work; $env:TMP = $work      # build temp files on the same drive
-
-# ---- 4. the recompiler and the EBOOT ------------------------------------------------
 
 Step 7 "recompiler" "Building the recompiler"
 $rc = Join-Path $src "psprecomp"
@@ -474,8 +388,6 @@ Run $recomp @("extract", $Iso, "PSP_GAME/SYSDIR/EBOOT.BIN", $work) "Reading the 
 $eboot = Get-ChildItem $work -Filter "*SYSDIR_EBOOT.BIN" | Select-Object -First 1
 if (-not $eboot) { Fail "the ISO has no PSP_GAME/SYSDIR/EBOOT.BIN. Is it a PSP game disc?" }
 
-# The same check the game makes at start (port/host/prod.c): a plain ELF whose
-# code region hashes (FNV-1a 64) to the NPJH50332 code this source was made for.
 Add-Type -TypeDefinition @"
 public static class EbootCheck {
     public static string Why(byte[] b) {
@@ -505,8 +417,6 @@ $why = [EbootCheck]::Why([System.IO.File]::ReadAllBytes($eboot.FullName))
 if ($why) { Fail "the disc's EBOOT cannot be used: $why." }
 Say "EBOOT OK: Phantasy Star Portable 2 Infinity (NPJH50332)."
 
-# ---- 5. generate and compile --------------------------------------------------------
-
 Step 9 "generate" "Generating the game's C code from your EBOOT"
 $port = Join-Path $src "port"
 Push-Location $port
@@ -522,8 +432,6 @@ Run $cmake @("--build", "$port\build-prod", "--config", "Release", "--parallel",
 if (-not (Test-Path (Join-Path $game "psp2i.exe"))) { Fail "the build finished but $game\psp2i.exe is missing." }
 Copy-Item $eboot.FullName (Join-Path $game "EBOOT.BIN") -Force
 New-Item -ItemType Directory -Force (Join-Path $game "GameData") | Out-Null
-
-# ---- 6. done; optional clean-up -----------------------------------------------------
 
 Step 11 "done" "Done"
 Say "The game is in: $game"

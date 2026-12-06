@@ -1,20 +1,3 @@
-# H.264 movies (sceMpeg) through Cisco's OpenH264 decoder.
-#
-# host/h264_openh264.c loads Cisco's prebuilt openh264 DLL at run time. Cisco's
-# H.264 patent licence covers that binary only when each user's machine
-# downloads it from Cisco, so the DLL is not shipped: the game fetches it from
-# ciscobinary.openh264.org on first start, checks its SHA-256, and keeps it
-# next to the exe (psp2i_display.ini openh264=off turns this off).
-#
-# What the build needs, fetched here at configure time:
-#   - the decoder's C API headers (BSD-2), matching the DLL's version exactly,
-#     since the interface is a vtable;
-#   - bzip2 1.0.8's source (BSD-style licence): Cisco publishes the DLL only
-#     as .bz2, so its decompressor is compiled into the game.
-#
-# psp2i_fetch_openh264(<inc-out> <bz2-out>) sets the header directory and the
-# bzip2 source directory, or empties both when offline (movies are then black,
-# with their sound).
 
 set(PSP2I_OPENH264_VERSION 2.6.0)
 

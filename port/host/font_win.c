@@ -1,4 +1,3 @@
-/* The game's text font on Windows, drawn by GDI. See font_win.h. */
 
 #include "font_win.h"
 
@@ -15,8 +14,6 @@
 #define MAX_CHOICES 64
 #define NFALLBACK   4
 
-/* The PSP font's size (jpn0.pgf): capitals about 14 pixels tall, full-width
- * characters 18 pixels apart, an 18 pixel line. */
 #define CAP_PX   14
 #define CJK_EM   18
 #define LINE_PX  18
@@ -24,32 +21,27 @@
 enum { CH_SYSTEM, CH_PSP, CH_FILE };
 typedef struct {
     int     kind;
-    char    name[40];          /* menu */
-    char    key[MAX_PATH];     /* ini */
-    wchar_t path[MAX_PATH];    /* CH_FILE: the font file */
-    int     added;             /* CH_FILE: registered with GDI (AddFontResourceEx) */
+    char    name[40];
+    char    key[MAX_PATH];
+    wchar_t path[MAX_PATH];
+    int     added;
     wchar_t family[LF_FACESIZE];
 } choice;
 
 static choice g_ch[MAX_CHOICES];
 static int    g_n;
 
-/* Characters the chosen font lacks: Japanese, then Korean. */
 static const wchar_t *const FALLBACK[NFALLBACK] = { L"Yu Gothic UI", L"Meiryo", L"MS Gothic", L"Malgun Gothic" };
 
-/* The fonts drawing now: [0] the chosen one, then the fallbacks present. */
 static HDC   g_dc;
 static HFONT g_font[1 + NFALLBACK];
 static int   g_nfont;
-
-/* ---- the choices ------------------------------------------------------------ */
 
 static int has_ext(const wchar_t *s, const wchar_t *ext) {
     const size_t n = wcslen(s), e = wcslen(ext);
     return n > e && !_wcsicmp(s + n - e, ext);
 }
 
-/* "My Font.ttf" -> "MY FONT" (the menu draws ASCII; others become '?'). */
 static void menu_name(const wchar_t *file, char *out, size_t cap) {
     size_t o = 0;
     const wchar_t *dot = wcsrchr(file, L'.');
@@ -116,11 +108,6 @@ int font_win_find(const char *key) {
     return -1;
 }
 
-/* ---- a font file's family name ------------------------------------------------
- * GDI selects a font by family, so a file from the fonts folder is registered
- * for this process (AddFontResourceEx) and its family read from the 'name'
- * table: name ID 1, Windows platform, US English preferred. */
-
 static unsigned be16(const uint8_t *p) { return (unsigned)p[0] << 8 | p[1]; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)be16(p) << 16 | be16(p + 2); }
 
@@ -136,7 +123,7 @@ static int family_from_file(const wchar_t *path, wchar_t *out, size_t cap) {
     const size_t size = (size_t)n;
     int rc = -1;
     size_t font = 0;
-    if (!memcmp(d, "ttcf", 4) && size >= 16) font = be32(d + 12);    /* a collection: its first font */
+    if (!memcmp(d, "ttcf", 4) && size >= 16) font = be32(d + 12);
     if (font + 12 > size) goto done;
     const unsigned ntab = be16(d + font + 4);
     size_t name = 0, name_len = 0;
@@ -149,7 +136,7 @@ static int family_from_file(const wchar_t *path, wchar_t *out, size_t cap) {
     int best = -1, best_score = 0;
     for (unsigned i = 0; i < count && name + 6 + (i + 1) * 12 <= size; i++) {
         const uint8_t *r = d + name + 6 + i * 12;
-        if (be16(r) != 3 || be16(r + 6) != 1) continue;              /* Windows platform, family */
+        if (be16(r) != 3 || be16(r + 6) != 1) continue;
         const int score = be16(r + 4) == 0x409 ? 2 : 1;
         if (score > best_score) { best = (int)i; best_score = score; }
     }
@@ -168,10 +155,6 @@ done:
     return rc;
 }
 
-/* ---- drawing ------------------------------------------------------------------ */
-
-/* A font of `face` with an em of em_px pixels; NULL unless GDI has that face
- * (it would otherwise substitute another without saying so). */
 static HFONT make_font(const wchar_t *face, int em_px) {
     HFONT f = CreateFontW(-em_px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
                           CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
@@ -186,7 +169,6 @@ static HFONT make_font(const wchar_t *face, int em_px) {
 
 static const MAT2 IDENTITY = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
 
-/* The em that gives `face` capitals CAP_PX tall (measured on 'H' at 100 px). */
 static int em_for_caps(const wchar_t *face) {
     HFONT f = make_font(face, 100);
     if (!f) return CJK_EM;
@@ -207,7 +189,6 @@ static void fonts_free(void) {
     g_nfont = 0;
 }
 
-/* Load `face` (and the fallbacks) for drawing. 0 if the face itself is there. */
 static int fonts_load(const wchar_t *face) {
     fonts_free();
     HFONT f = make_font(face, em_for_caps(face));
@@ -218,7 +199,6 @@ static int fonts_load(const wchar_t *face) {
     return 0;
 }
 
-/* psp_font_host_fn: the first font that has the character draws it. */
 static int host_glyph(uint32_t code, psp_pgf_glyph *g, uint8_t *px, size_t cap) {
     if (code > 0xFFFF || !g_dc) return -1;
     const wchar_t wc = (wchar_t)code;
@@ -226,7 +206,7 @@ static int host_glyph(uint32_t code, psp_pgf_glyph *g, uint8_t *px, size_t cap) 
         SelectObject(g_dc, g_font[k]);
         WORD gi = 0;
         if (GetGlyphIndicesW(g_dc, &wc, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS) != 1 || gi == 0xFFFF) continue;
-        if (gi == 0 && code != 0x20) continue;                       /* .notdef */
+        if (gi == 0 && code != 0x20) continue;
         GLYPHMETRICS gm;
         const DWORD need = GetGlyphOutlineW(g_dc, wc, GGO_GRAY4_BITMAP, &gm, 0, NULL, &IDENTITY);
         if (need == GDI_ERROR) continue;
@@ -246,10 +226,10 @@ static int host_glyph(uint32_t code, psp_pgf_glyph *g, uint8_t *px, size_t cap) 
         uint8_t *buf = (uint8_t *)malloc(need);
         if (!buf) return -1;
         if (GetGlyphOutlineW(g_dc, wc, GGO_GRAY4_BITMAP, &gm, need, buf, &IDENTITY) == GDI_ERROR) { free(buf); return -1; }
-        const int pitch = (w + 3) & ~3;                              /* rows are DWORD-aligned, a byte per pixel */
+        const int pitch = (w + 3) & ~3;
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++) {
-                const uint8_t v = buf[y * pitch + x];               /* 0..16 */
+                const uint8_t v = buf[y * pitch + x];
                 px[y * w + x] = (uint8_t)(v > 15 ? 15 : v);
             }
         free(buf);
@@ -258,7 +238,6 @@ static int host_glyph(uint32_t code, psp_pgf_glyph *g, uint8_t *px, size_t cap) 
     return -1;
 }
 
-/* The user's message font (Settings > fonts, or Segoe UI). */
 static void system_face(wchar_t *out, size_t cap) {
     NONCLIENTMETRICSW ncm;
     memset(&ncm, 0, sizeof ncm);
@@ -295,7 +274,7 @@ int font_win_select(int i) {
         i = 0;
     }
     system_face(face, LF_FACESIZE);
-    if (fonts_load(face) != 0) {                /* the default when the user's font is not there */
+    if (fonts_load(face) != 0) {
         fprintf(stderr, "font: system font \"%ls\" unavailable\n", face);
         const wchar_t *def = fonts_load(L"Segoe UI") == 0 ? L"Segoe UI" : fonts_load(FALLBACK[0]) == 0 ? FALLBACK[0] : L"none";
         _snwprintf(face, LF_FACESIZE, L"%ls", def);
@@ -305,7 +284,7 @@ int font_win_select(int i) {
     return i;
 }
 
-#else  /* not Windows: the PGF files only */
+#else
 
 int font_win_init(const char *fonts_dir, const char *pgf_dir) { (void)fonts_dir; (void)pgf_dir; return 1; }
 int font_win_count(void) { return 1; }

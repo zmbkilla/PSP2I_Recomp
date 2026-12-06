@@ -1,4 +1,3 @@
-/* OpenGL entry points, loaded at run time. See gl_load.h. */
 #include "gl_load.h"
 
 #include <stdio.h>
@@ -44,7 +43,6 @@ GLuint gl_program(const char *what, const char *vs, const char *fs) {
     GLuint p = glCreateProgram();
     glAttachShader(p, v);
     glAttachShader(p, f);
-    /* Fixed attribute and output slots, so no layout qualifiers are needed. */
     glBindAttribLocation(p, 0, "a_p");
     glBindAttribLocation(p, 1, "a_uv");
     glBindAttribLocation(p, 2, "a_c");

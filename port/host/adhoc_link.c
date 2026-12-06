@@ -1,39 +1,4 @@
-/* Ad hoc play's link (psprecomp/adhoc.h) on Windows: one TCP connection per
- * player, IPv4 or IPv6. See port/ADHOC.md.
- *
- * When the game starts an ad hoc session, a small window asks Host or Join.
- * The host listens (on every address, IPv6 and IPv4, port adhoc_port); a
- * joiner connects to the address it types. Every message goes over that one
- * connection; the host passes messages between joiners on. The link is this
- * project's own design:
- *
- *   frame:   u32 length (of what follows, little-endian), u8 kind, body
- *   HELLO 1: the joiner's address (6) and nickname (32)
- *   PEERS 2: u8 count, then address (6) + nickname (32) per player (the host
- *            sends the whole list -- itself included -- on every change)
- *   MSG   3: from (6), to (6; FF..FF everyone), the game's message
- *   AUTH  4: (host, when its room has a password, after a HELLO) u8 0 = the
- *            room needs a password / 1 = the last answer was wrong, then a
- *            16-byte random challenge
- *   PROOF 5: (joiner, when its game picks this host to join) SHA-256 of the
- *            challenge followed by the password (32); the password itself is
- *            never sent. Wrong: AUTH 1 with a new challenge, and the
- *            connection is dropped after AUTH_TRIES wrong answers.
- *   OK    6: (host) the password was right.
- *   PLUGINS 7: (host, right after a HELLO) u8 count, then per plugin its
- *            name (32), version (16) and the SHA-256 of its file (32).
- * A joiner in a password room sees the room (the host's HELLOs and PEERS
- * with the host in it) but is not in the session -- not in anyone's player
- * list, its messages dropped -- until its password is right. Its game's JOIN
- * waits for that (adhoc_link_join_gate, psp_adhoc_set_join_gate).
- *
- * Plugins: a joiner whose host runs plugins is shown the host's list when its
- * game picks the room, before the JOIN goes out, and joins or backs out.
- * While it plays in that session only its plugins with the same file as one
- * of the host's run; the rest are off until the session ends.
- *
- * Addresses are made up at start (02:50:32:69:xx:yy, locally administered),
- * so two copies of the game on one PC never clash. */
+
 
 #include "adhoc_link.h"
 #include "plugins.h"
@@ -57,7 +22,7 @@ enum { K_HELLO = 1, K_PEERS = 2, K_MSG = 3, K_AUTH = 4, K_PROOF = 5, K_OK = 6, K
 #define PROOF 32
 #define AUTH_TRIES 5
 #define PASS_MAX 32
-#define MAX_CONN 15                       /* joiners a host takes */
+#define MAX_CONN 15
 #define FRAME_MAX (64 * 1024)
 #define PLUGIN_WIRE (PLUGIN_NAME_LEN + PLUGIN_VER_LEN + 32)
 
@@ -79,39 +44,34 @@ typedef struct {
     SOCKET s;
     uint8_t mac[6];
     char nick[NICK];
-    int known;                            /* its HELLO arrived: it sees the room */
-    int authed;                           /* host: in the session (no password, or the right one) */
-    int asked;                            /* host: AUTH sent, the password not right yet */
-    int tries;                            /* host: wrong answers so far */
-    uint8_t nonce[NONCE];                 /* host: the challenge it was sent */
+    int known;
+    int authed;
+    int asked;
+    int tries;
+    uint8_t nonce[NONCE];
     uint8_t *in;
     uint32_t in_len, in_cap;
 } conn;
-static conn g_conn[MAX_CONN + 1];        /* host: joiners; joiner: [0] the host */
+static conn g_conn[MAX_CONN + 1];
 static SOCKET g_listen = INVALID_SOCKET;
 static HANDLE g_thread;
 static volatile LONG g_stop;
 
-static psp_adhoc_peer g_peers[16];       /* the session, this player not included */
+static psp_adhoc_peer g_peers[16];
 static int g_npeers;
 
-/* The room password: the host's (empty: an open room); a joiner's request
- * for one (main thread answers through adhoc_link_password_answer). */
 static char g_room_pass[PASS_MAX];
 static uint8_t g_join_nonce[NONCE];
 static volatile LONG g_pw_want, g_pw_wrong, g_pw_cancel;
-static volatile LONG g_room_locked;      /* joiner: the host's room has a password */
-static volatile LONG g_pw_ok;            /* joiner: the host took our password */
-static volatile LONG g_pw_asking;        /* joiner: the game's JOIN waits on the prompt / the host */
+static volatile LONG g_room_locked;
+static volatile LONG g_pw_ok;
+static volatile LONG g_pw_asking;
 
-/* Joiner: the host's plugins (its PLUGINS frame) and the player's answer to
- * the list (main thread, adhoc_link_plugins_answer). */
-static plugin_id *g_hp;                  /* any number (the PLUGINS frame: a 2-byte count) */
+static plugin_id *g_hp;
 static int g_nhp, g_chp;
 static volatile LONG g_pl_want, g_pl_ok, g_pl_cancel, g_pl_asking;
-static volatile LONG g_pl_restricted;     /* joiner: its plugins cut to the host's for this session */
+static volatile LONG g_pl_restricted;
 
-/* SHA-256(challenge || password) with Windows' CNG; 0 on success. */
 static int proof_of(const uint8_t nonce[NONCE], const char *pass, uint8_t out[PROOF]) {
     BCRYPT_ALG_HANDLE alg = NULL;
     BCRYPT_HASH_HANDLE h = NULL;
@@ -128,7 +88,6 @@ static int proof_of(const uint8_t nonce[NONCE], const char *pass, uint8_t out[PR
 
 static void new_nonce(uint8_t n[NONCE]) { BCryptGenRandom(NULL, n, NONCE, BCRYPT_USE_SYSTEM_PREFERRED_RNG); }
 
-/* messages for this player */
 typedef struct msg { struct msg *next; uint8_t from[6]; uint32_t len; uint8_t data[]; } msg;
 static msg *g_qhead, *g_qtail;
 
@@ -141,8 +100,6 @@ static void lg(const char *fmt, ...) {
     fprintf(stderr, "adhoc link: %s\n", line);
     if (g_log) g_log("[adhoc] %s", line);
 }
-
-/* ---- framing ---------------------------------------------------------------------------- */
 
 static int send_all(SOCKET s, const uint8_t *p, int n) {
     while (n > 0) {
@@ -174,7 +131,6 @@ static void queue_local(const uint8_t from[6], const uint8_t *data, uint32_t len
     g_qtail = m;
 }
 
-/* host: the player list (itself first) to every joiner, and as its own peers */
 static void host_peers_changed(void) {
     uint8_t buf[1 + 16 * (6 + NICK)];
     int n = 0;
@@ -183,7 +139,7 @@ static void host_peers_changed(void) {
     n = 1;
     g_npeers = 0;
     for (int i = 0; i < MAX_CONN && n < 16; i++) {
-        if (g_conn[i].s == INVALID_SOCKET || !g_conn[i].authed) continue;   /* in the session only */
+        if (g_conn[i].s == INVALID_SOCKET || !g_conn[i].authed) continue;
         memcpy(buf + 1 + n * (6 + NICK), g_conn[i].mac, 6);
         memcpy(buf + 1 + n * (6 + NICK) + 6, g_conn[i].nick, NICK);
         memcpy(g_peers[g_npeers].mac, g_conn[i].mac, 6);
@@ -220,7 +176,6 @@ static void drop_conn(conn *c) {
     }
 }
 
-/* one whole frame from conn c (under the lock) */
 static void on_frame(conn *c, const uint8_t *f, uint32_t len) {
     if (!len) return;
     const int kind = f[0];
@@ -229,8 +184,8 @@ static void on_frame(conn *c, const uint8_t *f, uint32_t len) {
         memcpy(c->mac, f, 6);
         memcpy(c->nick, f + 6, NICK);
         c->nick[NICK - 1] = 0;
-        c->known = 1;                         /* it sees the room (HELLOs, PEERS) */
-        {                                     /* this host's plugins, before anything else */
+        c->known = 1;
+        {
             int n = plugins_list(NULL, 0);
             if (n > 0xFFFF) n = 0xFFFF;
             plugin_id *ids = (plugin_id *)calloc((size_t)(n ? n : 1), sizeof *ids);
@@ -248,7 +203,7 @@ static void on_frame(conn *c, const uint8_t *f, uint32_t len) {
             }
             free(ids); free(b);
         }
-        if (g_room_pass[0]) {                 /* the room has a password: asked when its game joins */
+        if (g_room_pass[0]) {
             uint8_t a[1 + NONCE] = { 0 };
             new_nonce(c->nonce);
             memcpy(a + 1, c->nonce, NONCE);
@@ -281,7 +236,7 @@ static void on_frame(conn *c, const uint8_t *f, uint32_t len) {
     } else if (kind == K_AUTH && !g_is_host && len >= 1 + NONCE) {
         memcpy(g_join_nonce, f + 1, NONCE);
         InterlockedExchange(&g_room_locked, 1);
-        if (f[0] && g_pw_asking) {                /* wrong: ask the player again */
+        if (f[0] && g_pw_asking) {
             lg("the host refused the password: asking again");
             InterlockedExchange(&g_pw_wrong, 1);
             InterlockedExchange(&g_pw_want, 1);
@@ -325,7 +280,7 @@ static void on_frame(conn *c, const uint8_t *f, uint32_t len) {
         const uint32_t dlen = len - 12;
         const int all = !memcmp(to, BCAST, 6);
         if (all || !memcmp(to, g_mac, 6)) queue_local(from, data, dlen);
-        if (g_is_host)                       /* pass it on, to players in the session */
+        if (g_is_host)
             for (int i = 0; i < MAX_CONN; i++) {
                 conn *o = &g_conn[i];
                 if (o == c || o->s == INVALID_SOCKET || !o->authed) continue;
@@ -392,13 +347,11 @@ static DWORD WINAPI net_thread(LPVOID arg) {
     return 0;
 }
 
-/* ---- host / join ------------------------------------------------------------------------- */
-
 static int start_host(void) {
     SOCKET s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) { lg("cannot open a socket (%d)", WSAGetLastError()); return -1; }
     const DWORD off = 0;
-    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof off);   /* IPv4 too */
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof off);
     struct sockaddr_in6 a;
     memset(&a, 0, sizeof a);
     a.sin6_family = AF_INET6;
@@ -451,8 +404,6 @@ static int start_join(const char *host) {
     return 0;
 }
 
-/* No time limits of the link's own on a slow connection; keep-alive only
- * notices one that is really gone (a closed laptop, a lost route). */
 static void tune(SOCKET s) {
     const BOOL one = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
@@ -466,12 +417,10 @@ static void start_thread(void) {
 
 static void l_end(void);
 
-/* ---- the Host / Join window ---------------------------------------------------------------- */
-
 enum { ID_HOST = 101, ID_JOIN, ID_ADDR, ID_PORT, ID_OK, ID_CANCEL, ID_PROMPT };
 static HWND g_dlg;
-static int g_dlg_result;                 /* 0 open, 1 ok, -1 cancelled */
-static int g_role;                       /* PSP_ADHOC_ROLE_* of this begin(), for ask_thread */
+static int g_dlg_result;
+static int g_role;
 
 static void my_addresses(char *out, size_t cap) {
     char name[256];
@@ -485,21 +434,15 @@ static void my_addresses(char *out, size_t cap) {
     for (struct addrinfo *r = res; r && n + 64 < cap; r = r->ai_next) {
         char ip[64];
         if (getnameinfo(r->ai_addr, (socklen_t)r->ai_addrlen, ip, sizeof ip, NULL, 0, NI_NUMERICHOST) != 0) continue;
-        if (strchr(ip, '%')) continue;                           /* link-local IPv6 */
+        if (strchr(ip, '%')) continue;
         n += (size_t)snprintf(out + n, cap - n, "%s%s", n ? ", " : "", ip);
     }
     freeaddrinfo(res);
 }
 
-/* The window's answer, taken when OK is pressed. */
 static int g_ans_host, g_ans_port;
 static char g_ans_addr[256];
 
-/* ---- the controller in the window ----
- * The main thread hands over the buttons it polls (adhoc_link_pad); the
- * window reads them on a timer. The address: D-pad left / right moves along
- * it, up / down changes the character there, Square deletes it; L / R picks
- * Host / Join (when asked); Circle OK, Cross Cancel. */
 #define PAD_UP       0x0010u
 #define PAD_RIGHT    0x0020u
 #define PAD_DOWN     0x0040u
@@ -592,11 +535,8 @@ static HWND add(HWND p, const char *cls, const char *text, DWORD style, int x, i
     return c;
 }
 
-/* The ad hoc prompt in the game window (join_prompt.c, main.c): when on,
- * hosting asks the port and joining the host's address and port there
- * instead of this window -- a controller answers it like the settings menu. */
 static int g_use_prompt;
-static volatile LONG g_prompt_want, g_prompt_answer;   /* answer: 0 waiting, 1 answered, -1 cancelled */
+static volatile LONG g_prompt_want, g_prompt_answer;
 static char g_prompt_addr[256];
 static int g_prompt_port;
 
@@ -625,10 +565,6 @@ int adhoc_link_password_wanted(int *wrong) {
     return 1;
 }
 
-/* The join gate (psp_adhoc_set_join_gate), on the game thread: an open
- * room, or the password taken: join; otherwise ask the player (once per
- * try) and hold the JOIN until the host's OK, or turn it down on cancel. */
-/* The joiner's plugins, cut to the host's for the session it now joins. */
 static void join_restrict(void) {
     if (InterlockedExchange(&g_pl_restricted, 1)) return;
     const int on = plugins_restrict(g_hp, g_nhp);
@@ -639,7 +575,7 @@ static void join_restrict(void) {
 int adhoc_link_join_gate(const uint8_t host[6]) {
     (void)host;
     if (g_is_host) return 1;
-    if (g_nhp && !g_pl_ok) {                  /* the host's plugins: shown first */
+    if (g_nhp && !g_pl_ok) {
         if (InterlockedExchange(&g_pl_cancel, 0)) { InterlockedExchange(&g_pl_asking, 0); return -1; }
         if (!InterlockedExchange(&g_pl_asking, 1)) {
             lg("joining a room whose host runs plugins: showing the list");
@@ -684,7 +620,7 @@ void adhoc_link_password_answer(int ok, const char *password) {
 
 static DWORD WINAPI ask_thread(LPVOID arg) {
     (void)arg;
-    int host = 0, auto_typed = 0;             /* auto_typed: answered without the window */
+    int host = 0, auto_typed = 0;
     char typed[256] = "";
     int tport = g_port;
     const char *auto_pick = getenv("PSP2I_ADHOC");
@@ -741,7 +677,7 @@ static DWORD WINAPI ask_thread(LPVOID arg) {
     add(g_dlg, "BUTTON", "Cancel", WS_TABSTOP, 272, 166, 84, 26, ID_CANCEL, f);
     add(g_dlg, "STATIC", "Controller: D-pad left/right move, up/down change, Square delete, "
         "L/R Host/Join, Circle OK, Cross cancel.", SS_LEFT, 12, 200, 350, 32, 0, f);
-    g_pad_prev = (uint32_t)g_pad_now;          /* a button already held opens nothing */
+    g_pad_prev = (uint32_t)g_pad_now;
     g_caret = (int)strlen(g_addr);
     SetTimer(g_dlg, 1, 50, NULL);
     CheckRadioButton(g_dlg, ID_HOST, ID_JOIN, g_addr[0] ? ID_JOIN : ID_HOST);
@@ -749,8 +685,6 @@ static DWORD WINAPI ask_thread(LPVOID arg) {
     SetForegroundWindow(g_dlg);
     SetFocus(GetDlgItem(g_dlg, g_addr[0] ? ID_ADDR : ID_OK));
 
-    /* The game said which (its matching mode): host asks nothing; join asks
-     * only the host's address. */
     if (g_role == PSP_ADHOC_ROLE_JOIN) {
         SetDlgItemTextA(g_dlg, ID_PROMPT, "Join a session by the host's address:");
         ShowWindow(GetDlgItem(g_dlg, ID_HOST), SW_HIDE);
@@ -766,7 +700,6 @@ static DWORD WINAPI ask_thread(LPVOID arg) {
         g_dlg_result = 1;
         DestroyWindow(g_dlg);
     }
-    /* PSP2I_ADHOC=host or join:<address>: answered without the player (tests). */
     if (g_dlg_result == 0 && auto_ok) {
         host = !strcmp(auto_pick, "host");
         if (!host) snprintf(typed, sizeof typed, "%s", auto_pick + 5);
@@ -784,7 +717,7 @@ static DWORD WINAPI ask_thread(LPVOID arg) {
         DispatchMessageA(&m);
     }
 answered:
-    if (g_dlg_result == 1 && !host && !auto_typed) {          /* the window's answer */
+    if (g_dlg_result == 1 && !host && !auto_typed) {
         host = g_ans_host;
         snprintf(typed, sizeof typed, "%s", g_ans_addr);
         tport = g_ans_port;
@@ -803,7 +736,7 @@ answered:
     if (rc != 0) { InterlockedExchange(&g_state, PSP_ADHOC_LINK_FAILED); return 0; }
     start_thread();
     if (host) { InterlockedExchange(&g_state, PSP_ADHOC_LINK_UP); return 0; }
-    for (int i = 0; i < 600 && g_state == PSP_ADHOC_LINK_ASKING; i++) Sleep(100);   /* the host's player list: up to 60 s (far-away players) */
+    for (int i = 0; i < 600 && g_state == PSP_ADHOC_LINK_ASKING; i++) Sleep(100);
     if (g_state == PSP_ADHOC_LINK_ASKING) {
         lg("the host did not answer");
         l_end();
@@ -812,14 +745,11 @@ answered:
     return 0;
 }
 
-/* ---- psp_adhoc_link ---------------------------------------------------------------------- */
-
-
 static void l_begin(int role) {
     if (g_state == PSP_ADHOC_LINK_ASKING) return;
     l_end();
     g_role = role;
-    g_room_pass[0] = '\0';                    /* set by the host's prompt answer */
+    g_room_pass[0] = '\0';
     InterlockedExchange(&g_pw_want, 0);
     InterlockedExchange(&g_pw_wrong, 0);
     InterlockedExchange(&g_pw_cancel, 0);
@@ -854,7 +784,7 @@ static void l_end(void) {
     g_qtail = NULL;
     g_npeers = 0;
     if (g_state != PSP_ADHOC_LINK_IDLE) lg("session ended");
-    if (InterlockedExchange(&g_pl_restricted, 0)) plugins_restrict(NULL, -1);   /* all back on */
+    if (InterlockedExchange(&g_pl_restricted, 0)) plugins_restrict(NULL, -1);
     InterlockedExchange(&g_state, PSP_ADHOC_LINK_IDLE);
     LeaveCriticalSection(&g_lock);
 }

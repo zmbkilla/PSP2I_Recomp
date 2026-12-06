@@ -1,16 +1,8 @@
 @echo off
-rem Build the PORT (my build playground): port\build\Release\psp2i.exe.
-rem
-rem   build_port.bat           compile only (what you want most of the time)
-rem   build_port.bat regen     first rebuild the recompiler and regenerate port\gen from FinalBuild\EBOOT.BIN
-rem                            (needed after changing port\hooks.txt, port\fixes.txt or the recompiler)
-rem
-rem Nothing here copies into FinalBuild or prod; see build_finalbuild.bat / build_prod.bat.
 setlocal
 set "ROOT=%~dp0"
 cd /d "%ROOT%"
 
-rem Temp files on F: (C: runs out of space).
 if not exist "%ROOT%port\testwork\tmp" mkdir "%ROOT%port\testwork\tmp"
 set "TEMP=%ROOT%port\testwork\tmp"
 set "TMP=%ROOT%port\testwork\tmp"

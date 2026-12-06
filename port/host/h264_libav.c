@@ -1,6 +1,4 @@
-/* FFmpeg H.264 backend for the SDL host. The runtime already demultiplexes
- * PSMF and supplies Annex-B access units. Inspired by kion/psp2i-recomp's
- * h264_libav.c; this adapter uses psprecomp's codec contract directly. */
+
 #include "h264_libav.h"
 #include <psprecomp/hle.h>
 #include <libavcodec/avcodec.h>
@@ -55,8 +53,7 @@ static void *open_decoder(void) {
     if (avcodec_open2(d->ctx, codec, NULL) < 0) { close_decoder(d); return NULL; }
     return d;
 }
-/* Receive everything before sending more input: EAGAIN must never discard an
- * access unit. Queue frames because the runtime accepts one picture per call. */
+
 static int receive_pictures(decoder *d) {
     for (;;) {
         AVFrame *f = av_frame_alloc();
@@ -71,9 +68,7 @@ static int receive_pictures(decoder *d) {
             av_frame_free(&f);
             return -1;
         }
-        /* psprecomp's movie CSC expects studio-range BT.601. Some cutscenes
-         * are full-range YUV420P: accepting their planes unchanged washes out
-         * or clips the picture, so normalize range before handing it over. */
+
         if (f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG) {
             AVFrame *limited = av_frame_alloc();
             if (!limited) { av_frame_free(&f); return -1; }
@@ -121,7 +116,6 @@ static int decode(void *opaque, const uint8_t *au, int size, int64_t pts, psp_vi
     if (au) {
         if (size <= 0 || d->draining) return -1;
         av_packet_unref(d->packet);
-        /* av_new_packet provides the zero padding required by libavcodec. */
         if (av_new_packet(d->packet, size) < 0) return -1;
         memcpy(d->packet->data, au, (size_t)size);
         d->packet->pts = pts;

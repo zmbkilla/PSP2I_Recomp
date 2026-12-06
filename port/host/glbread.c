@@ -1,12 +1,9 @@
-/* glTF binary reading for model loading -- see glbread.h. */
 #include "glbread.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* ---- JSON ----------------------------------------------------------------------- */
 
 typedef struct { const char *p, *end; int bad; } jsp;
 
@@ -23,7 +20,7 @@ static char *parse_string(jsp *s) {
             c = *s->p++;
             if (c == 'n') c = '\n'; else if (c == 't') c = '\t'; else if (c == 'r') c = '\r';
             else if (c == 'b') c = '\b'; else if (c == 'f') c = '\f';
-            else if (c == 'u') {                     /* \uXXXX: kept as '?' unless ASCII */
+            else if (c == 'u') {
                 unsigned v = 0;
                 for (int k = 0; k < 4 && s->p < s->end; k++) { const char h = *s->p++; v = v * 16 + (unsigned)(h >= 'a' ? h - 'a' + 10 : h >= 'A' ? h - 'A' + 10 : h - '0'); }
                 c = v < 128 ? (char)v : '?';
@@ -100,8 +97,6 @@ int js_int(const js *v, int dflt) { return v && (v->type == JS_NUM || v->type ==
 double js_num(const js *v, double dflt) { return v && v->type == JS_NUM ? v->num : dflt; }
 const char *js_str(const js *v) { return v && v->type == JS_STR ? v->str : NULL; }
 
-/* ---- GLB ------------------------------------------------------------------------ */
-
 int glb_load(const char *path, glb *g) {
     memset(g, 0, sizeof *g);
     FILE *f = fopen(path, "rb");
@@ -154,7 +149,6 @@ static int ncomp_of(const char *t) {
     return 0;
 }
 
-/* One accessor's elements, as doubles through `put`. */
 static int read_acc(const glb *g, int index, int *count, int *ncomp, double **out) {
     const js *a = js_at(js_get(g->root, "accessors"), index);
     if (!a) return -1;
@@ -221,8 +215,6 @@ uint8_t *glb_image_rgba(const glb *g, int index, int *w, int *h) {
     return p ? png_decode(p, len, w, h) : NULL;
 }
 
-/* ---- inflate (RFC 1951) ----------------------------------------------------------- */
-
 typedef struct { const uint8_t *p, *end; uint32_t bits; int nbits; int bad; } bits_in;
 
 static int getbits(bits_in *b, int n) {
@@ -267,7 +259,6 @@ static const uint8_t LEXT[29] = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,
 static const uint16_t DBASE[30] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
 static const uint8_t DEXT[30] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
 
-/* zlib stream -> malloc'd bytes (*n), or NULL. */
 static uint8_t *zinflate(const uint8_t *p, size_t len, size_t *n) {
     if (len < 6) return NULL;
     bits_in b = { p + 2, p + len, 0, 0, 0 };
@@ -342,8 +333,6 @@ static uint8_t *zinflate(const uint8_t *p, size_t len, size_t *n) {
     return out;
 }
 
-/* ---- PNG ------------------------------------------------------------------------- */
-
 static uint32_t be(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
 uint8_t *png_decode(const uint8_t *p, size_t n, int *pw, int *ph) {
@@ -376,7 +365,7 @@ uint8_t *png_decode(const uint8_t *p, size_t n, int *pw, int *ph) {
     if (!raw || nraw < (rowb + 1) * h) { free(raw); return NULL; }
     uint8_t *img = (uint8_t *)malloc(rowb * h), *rgba = (uint8_t *)malloc((size_t)w * h * 4);
     if (!img || !rgba) { free(raw); free(img); free(rgba); return NULL; }
-    for (uint32_t y = 0; y < h; y++) {                   /* undo the filters */
+    for (uint32_t y = 0; y < h; y++) {
         const uint8_t f = raw[y * (rowb + 1)], *src = raw + y * (rowb + 1) + 1;
         uint8_t *dst = img + y * rowb, *up = y ? dst - rowb : NULL;
         for (size_t x = 0; x < rowb; x++) {

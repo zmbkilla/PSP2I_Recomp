@@ -1,23 +1,4 @@
-/* Community ("prod") build: start-up check of everything the game needs.
- *
- * The prod build takes no command line. Everything is found from the folder
- * psp2i.exe is in ("the root"):
- *
- *   <root>\*.iso or <root>\GameData\*.iso            the game disc image, or else
- *   <root>\GameData\disc\PSP_GAME\PARAM.SFO, USRDIR\   the extracted disc
- *   <root>\EBOOT.BIN                                  a decrypted game EBOOT, or else the
- *                                                     disc's PSP_GAME\SYSDIR\EBOOT.BIN
- *   <root>\GameData\flash\font\*.pgf                  optional: the PSP firmware fonts (without
- *                                                     them the game's text uses a Windows font;
- *                                                     font_win.c)
- *   <root>\SDL3.dll                                   controllers, sound
- *   <root>\psp2i_atrac.dll                            the ATRAC music decoder
- *
- * The EBOOT must be a decrypted (plain ELF) NPJH50332 EBOOT: its code region
- * is checked against the code this build was recompiled from (the revival's
- * patched EBOOT differs only in data, so either is accepted). Anything missing
- * is listed in one message box, and the program exits.
- */
+
 #include "prod.h"
 
 #include <psprecomp/hle.h>
@@ -32,7 +13,6 @@
 #include <windows.h>
 #endif
 
-/* The recompiled code's extent in the EBOOT, and its FNV-1a 64 hash. */
 #define CODE_LO   0x08804040u
 #define CODE_HI   0x08DFC170u
 #define CODE_HASH 0xE94D5451B49E4AB4ull
@@ -62,7 +42,6 @@ static int dir_exists(const char *p) { (void)p; return 1; }
 static int glob_exists(const char *dir, const char *pattern) { (void)dir; (void)pattern; return 1; }
 #endif
 
-/* Append a line to the report. */
 static void add(char *out, size_t cap, const char *fmt, const char *arg) {
     size_t n = strlen(out);
     if (n + 4 >= cap) return;
@@ -71,7 +50,6 @@ static void add(char *out, size_t cap, const char *fmt, const char *arg) {
 
 static const char *check_eboot_buf(uint8_t *b, long len);
 
-/* NULL if the EBOOT at `path` is usable, else why not. */
 static const char *check_eboot(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return "cannot be read";
@@ -85,7 +63,6 @@ static const char *check_eboot(const char *path) {
     return check_eboot_buf(b, len);
 }
 
-/* The same for an EBOOT in memory (taken and freed). */
 static const char *check_eboot_buf(uint8_t *b, long len) {
     const char *why = NULL;
     if (len >= 4 && !memcmp(b, "~PSP", 4)) why = "is encrypted (~PSP): decrypt it first";
@@ -110,7 +87,6 @@ static const char *check_eboot_buf(uint8_t *b, long len) {
     return why;
 }
 
-/* The first *.iso in `d`, into out; 0 if there is none. */
 static int find_iso_in(const char *d, char *out, size_t cap) {
 #ifdef _WIN32
     char pat[800];

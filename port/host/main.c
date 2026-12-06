@@ -1,63 +1,4 @@
-/* psp2i — host for the recompiled Phantasy Star Portable 2 Infinity
- * (NPJH50332) module `psu`.
- *
- * What a PSP does between "load the executable" and "the game's code runs",
- * done here explicitly:
- *
- *   1. load the ELF's PT_LOAD segment at its link address;
- *   2. hand the rest of user memory (0x08800000-0x0A000000) above the module
- *      to the allocator -- the module's .bss runs to 0x08FA6744, so the
- *      allocator's built-in default would hand out the game's own globals;
- *   3. register every recompiled function for indirect calls;
- *   4. start module_start as the first thread, with argv[0] the boot path in
- *      guest memory, its $gp from the module info;
- *   5. run the scheduler, presenting the framebuffer every vblank.
- *
- * usage: psp2i [--root DIR] [--iso FILE | --extracted] [--eboot FILE] [--headless]
- *              [--seconds N] [--capture-every N] [--capture-dir DIR]
- *
- *   --root      directory holding flash/ (the PSP fonts), ms/ (memory stick)
- *               and, for an extracted disc, disc/; default: GameData next to
- *               the executable, else ./GameData
- *   --iso       the game's disc image (.iso), read directly; default: the first
- *               *.iso next to the executable, in the root, or in the root's
- *               parent folder
- *   --extracted use the extracted disc in <root>/disc/ even when an ISO is
- *               found (the default when there is none)
- *   --eboot     the decrypted EBOOT.BIN; default: EBOOT.BIN next to the
- *               executable, else the disc's PSP_GAME/SYSDIR/EBOOT.BIN
- *   --headless  no window
- *   --seconds   stop after N seconds of game time and print the report
- *   --capture-every / --capture-dir  dump the framebuffer as PPM every N vblanks
- *   --fps 30|60|120  initial frame rate through the game's own frame-rate API
- *               (the game at that rate; with interpolation=on in the settings
- *               60 / 120 are the game at 30 / 60 with a blended frame between
- *               each two -- OpenGL; at 120
- *               the emulated display refreshes at 120 Hz; F7 runs the
- *               frame-rate audit, F6 the press audit, rateaudit.c)
- *               (framerate.c); changeable at run time in the settings menu
- *   --menu-key F1..F9|F11  the keyboard key that opens/closes the settings
- *               menu (default F1; the controller's Guide or R3 also do)
- *   --show-fps / --hide-fps  the measured-FPS counter at start (default shown)
- *   --rs-speed 1.0..2.0  right-stick camera sensitivity at start (default
- *               1.0; the settings menu changes it in 0.25 steps)
- *   --rstick X,Y@VBLANK[+N]  scripted right stick (PSP-style bytes), for tests
- *   --replay-input FILE      play back a PSP2I_INPUT_RECORD=FILE recording (same
- *               input on the same game frame; its fps unless --fps)
- *   --overlay-shot VBLANK  (repeatable) save the presented image, overlay
- *               included, as <capture-dir>/overlay_<vblank>.ppm
- *   --audio / --no-audio  sound through SDL3.dll (audio_sdl.c): on by default
- *               with a window, off headless; PSP2I_AUDIO_DUMP=file.wav records
- *   --sdl / --no-sdl  controllers through SDL3.dll (input_sdl.c): on by default
- *               with a window, off headless unless --sdl
- *   --resolution 960x544|1280x720|1920x1080|2560x1440|3840x2160|fullscreen
- *               window size for this run (default: psp2i_display.ini next to
- *               the exe, else 1920x1080); the settings menu changes and saves
- *               it, Alt+Enter toggles fullscreen. PSP2I_PRESENT=gdi skips the
- *               GPU presenter (present.c) and scales with GDI.
- *   --oracle    (trace builds) diff the function at ADDR against an interpreter
- *               the first time it runs; see host/oracle.c
- */
+
 
 #include <ctype.h>
 #include <stdio.h>
@@ -96,7 +37,7 @@
 #include "prod.h"
 #include "present.h"
 #include "plugins.h"
-#include "psp2i_plugin.h"                 /* PSP2I_BTN_* (plugins_input) */
+#include "psp2i_plugin.h"
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -111,22 +52,16 @@
 #  define host_mkdir(p) mkdir(p, 0777)
 #endif
 
-/* Which build this is: the first line of the console log (a new name for each
- * build handed over for testing). */
-#define PSP2I_BUILD_NAME "2026-12-06e (Revised as a plugin; any function hookable)"
+#define PSP2I_BUILD_NAME "2026-12-07b (120: enemy speed -- 30 fps timing kept out of movement)"
 #define USER_PARTITION_TOP 0x0A000000u
 #define SCREEN_W 480
 #define SCREEN_H 272
 
-/* The window title: the game's name in the community build; dev builds add
- * their progress to it (see the vblank handler). */
 #ifdef PSP2I_PROD
 #define WINDOW_TITLE "Phantasy Star Portable 2 Infinity Recompiled"
 #else
 #define WINDOW_TITLE "PSP2i (recompiled)"
 #endif
-
-/* ---- ELF loading ---------------------------------------------------------- */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -147,7 +82,7 @@ typedef struct {
     uint32_t entry;
     uint32_t gp;
     uint32_t load_lo, load_hi;
-    uint32_t stub_lo, stub_hi;   /* .sceStub.text: the import thunks */
+    uint32_t stub_lo, stub_hi;
     char     name[29];
 } module_info;
 
@@ -166,31 +101,23 @@ int  d3d11_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w
 #include "gl_ge.h"
 #include "modelx.h"
 static void exe_dir(char *out, size_t cap);
-static void fps_choose(int menu_fps);      /* the menu's frame rate (60 / 120: interpolation, below on_vblank) */
+static void fps_choose(int menu_fps);
 
-/* The renderer (menu RENDERER, psp2i_display.ini renderer=, --renderer):
- * REN_D3D11 / REN_GL draw the GE on the GPU, REN_SOFTWARE is the reference. */
-static int g_renderer = REN_D3D11;        /* what runs now */
-static int g_gl_window;                   /* OpenGL presents into the window */
-static int g_ge_thread;                   /* OpenGL on the GE thread (ge_thread=on/off, --ge-thread; off by default) */
-static int g_interp;                      /* menu GRAPHICS > INTERPOLATION (interpolation=on/off; off by default) */
-static int g_fps_fixes = 1;               /* menu GRAPHICS > FPS FIXES (fps_fixes=on/off; on by default) */
+static int g_renderer = REN_D3D11;
+static int g_gl_window;
+static int g_ge_thread;
+static int g_interp;
+static int g_fps_fixes = 1;
 static int g_ge_thread_arg = -1;
-static int g_load_models;                 /* LOAD MODELS (load_models=on/off) */
+static int g_load_models;
 
 #ifdef _WIN32
-/* With the GE thread (OpenGL), the renderer is on that thread, so presenting
- * is work handed to it: each vblank asks it for the displayed frame and
- * takes the newest one it finished (a vblank later than without the thread),
- * and the composed picture goes to it to be drawn and swapped. The game
- * thread only copies pictures. (Showing the picture through present.c's swap
- * chain instead left OpenGL without a swap to pace it: its driver queue grew
- * to ~900 MB and the picture stalled.) */
+
 static SRWLOCK g_pr_lock = SRWLOCK_INIT;
 static struct { uint32_t addr, stride; int fmt, w, h; } g_pr_req;
 static volatile int g_pr_queued, g_sh_queued;
 static uint32_t *g_pr_buf, *g_pr_pub, *g_sh_buf, *g_sh_work;
-static int g_pr_result;                    /* the GE thread's last answer: 0 from VRAM, 1 new, 2 keep */
+static int g_pr_result;
 static uint64_t g_pr_seq, g_pr_taken;
 static struct { int w, h, x, y, vw, vh, cw, ch; } g_sh_req;
 
@@ -257,8 +184,6 @@ static void ge_thread_gl_init(void) {
 }
 #endif
 
-/* The displayed frame from the GPU renderer's asynchronous copy (1), keep the
- * last picture (2), or read VRAM (0). */
 static int gpu_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w, int h) {
 #ifdef _WIN32
     if (g_renderer == REN_GL && psp_ge_threaded()) return gl_present_mt(addr, stride, fmt, out, w, h);
@@ -292,7 +217,6 @@ static int load_elf(const char *path, module_info *mi) {
     return load_elf_buf(b, len, path, mi);
 }
 
-/* The ELF in memory (taken and freed); `path` names it in messages. */
 static int load_elf_buf(uint8_t *b, size_t len, const char *path, module_info *mi) {
     const Elf32_Ehdr *eh = (const Elf32_Ehdr *)b;
     if (len < sizeof *eh || memcmp(eh->ident, "\x7F" "ELF", 4) != 0 || eh->machine != 8) {
@@ -313,15 +237,12 @@ static int load_elf_buf(uint8_t *b, size_t len, const char *path, module_info *m
             free(b);
             return -1;
         }
-        /* .bss: the memory map starts zeroed, but be explicit. */
         for (uint32_t a = ph->vaddr + ph->filesz; a < ph->vaddr + ph->memsz; a++) psp_write8(a, 0);
         if (ph->vaddr < mi->load_lo) mi->load_lo = ph->vaddr;
         if (ph->vaddr + ph->memsz > mi->load_hi) mi->load_hi = ph->vaddr + ph->memsz;
         printf("PT_LOAD 0x%08X..0x%08X (file %u bytes)\n", ph->vaddr, ph->vaddr + ph->memsz, ph->filesz);
     }
 
-    /* $gp and the module name come from .rodata.sceModuleInfo:
-     * u16 attribute, u8 version[2], char name[28], u32 gp, ... */
     if (eh->shoff && eh->shstrndx < eh->shnum) {
         const Elf32_Shdr *sh = (const Elf32_Shdr *)(b + eh->shoff);
         const char *strtab = (const char *)(b + sh[eh->shstrndx].offset);
@@ -341,17 +262,12 @@ static int load_elf_buf(uint8_t *b, size_t len, const char *path, module_info *m
     return 0;
 }
 
-/* ---- hooks the generated code calls ------------------------------------- */
-
 void psp_syscall(uint32_t id) {
-    /* Firmware calls go through the import thunks, never a raw syscall, so
-     * reaching one means control is in data being executed as code. */
+
     fprintf(stderr, "psp2i: raw syscall 0x%05X reached\n", id);
     psp_ret(SCE_KERNEL_ERROR_NOTIMPLEMENTED);
 }
 
-/* An instruction the recompiler could not translate. Reported per address
- * with a count -- once a site is known, repeating it hides new ones. */
 #define UNIMPL_SITES 256
 static struct { uint32_t addr; uint64_t hits; const char *what; } g_unimpl[UNIMPL_SITES];
 static int g_unimpl_n;
@@ -368,14 +284,11 @@ void psp_unimplemented(uint32_t addr, const char *what) {
     fprintf(stderr, "psp2i: untranslated instruction at 0x%08X: %s\n", addr, what ? what : "?");
 }
 
-/* ---- presentation --------------------------------------------------------- */
-
-static int g_rscale = RS_NATIVE;            /* RENDER SCALE running now (OpenGL only; RS_*) */
-static uint32_t g_rgba[SCREEN_W * SCREEN_H];   /* 0xAARRGGBB for GDI: the frame plus the overlay */
-static uint32_t g_frame[SCREEN_W * SCREEN_H];  /* the game's frame alone (grab_frame, d3d11_present) */
+static int g_rscale = RS_NATIVE;
+static uint32_t g_rgba[SCREEN_W * SCREEN_H];
+static uint32_t g_frame[SCREEN_W * SCREEN_H];
 static int      g_have_frame;
 
-/* Convert the current framebuffer. Returns 0 if the game has not set one. */
 static int grab_frame(void) {
     uint32_t addr, stride, fmt;
     psp_display_get(&addr, &stride, &fmt);
@@ -399,37 +312,32 @@ static int grab_frame(void) {
 }
 
 static void ctrl_commit(void);
-static int g_dump_key;                     /* F12 pressed: capture on the next vblank */
+static int g_dump_key;
 
-/* The settings menu and the FPS counter (menu.c), drawn over the presented
- * image -- the same for either renderer, and never in the game's VRAM, so
- * F12 dumps and --capture-every frames stay the game's own. */
 static menu_state g_menu;
-static join_prompt g_jp;                   /* the ad hoc join prompt (join_prompt.c), when the link asks */
-/* The choice prompt (choice_prompt.c): a joiner is shown the host's
- * plugins, and plugins ask their questions (api->ask) in it. */
+static join_prompt g_jp;
+
 static choice_prompt g_cp;
 enum { CP_PLUGINS, CP_PLUGIN_ASK };
-static int g_cp_kind;                          /* what g_cp is showing */
-static int g_cp_who;                           /* CP_PLUGIN_ASK: the plugin asking */
+static int g_cp_kind;
+static int g_cp_who;
 static char g_cp_lines[CP_BODY_MAX][48];
 
-/* The choice prompt answered (r: 1 / 2 the row, -1 backed out). */
 static void cp_answered(int r) {
     if (g_cp_kind == CP_PLUGINS) adhoc_link_plugins_answer(r == 1);
     else plugins_ask_answer(g_cp_who, r);
 }
 static fps_meter  g_fpsm;
-static fps_meter  g_shownm;                 /* pictures shown (with blended ones: interpolation) */
-static uint32_t   g_host_held, g_host_latched;  /* MI_* from keys the game never sees */
-static uint32_t   g_keys_latched;          /* PSP bits of keys pressed since the last vblank */
+static fps_meter  g_shownm;
+static uint32_t   g_host_held, g_host_latched;
+static uint32_t   g_keys_latched;
 static char       g_menu_key_name[8] = "F1";
 
 static void draw_overlay_into(menu_image *im) {
     menu_image img = *im;
     if (g_menu.show_fps) fps_draw_both(&g_fpsm, gl_ge_interp() ? &g_shownm : NULL, &img);
 #ifndef PSP2I_PROD
-    {   /* F7's frame-rate audit, while it runs */
+    {
         const char *ra = rateaudit_status();
         if (ra[0]) menu_text(&img, 4, SCREEN_H - 22, ra, 0xFFD040u);
     }
@@ -437,7 +345,7 @@ static void draw_overlay_into(menu_image *im) {
     menu_draw(&g_menu, &img, framerate_game_fps(), g_menu_key_name);
     jp_draw(&g_jp, &img);
     cp_draw(&g_cp, &img);
-    if (!g_cp.open && !g_jp.open && !g_menu.open) {   /* plugins' lines (api->overlay_text), bottom up */
+    if (!g_cp.open && !g_jp.open && !g_menu.open) {
         const char *h;
         uint32_t rgb;
         for (int k = 0; k < 8 && plugins_overlay_line(k, &h, &rgb); k++) {
@@ -453,43 +361,38 @@ static void draw_overlay(void) {
     draw_overlay_into(&img);
 }
 
-/* What the window shows: the latest game frame with the overlay on top. */
 static void compose(void) {
     memcpy(g_rgba, g_frame, sizeof g_rgba);
     draw_overlay();
 }
 
-static uint64_t g_quit_at;                 /* QUIT GAME chosen (engine menu): 0 = not */
+static uint64_t g_quit_at;
 #ifdef _WIN32
 static HWND g_wnd;
-static int g_alt_enter;                     /* Alt+Enter pressed; handled with the menu */
+static int g_alt_enter;
 static uint32_t g_keys;
 static WPARAM g_menu_vk = VK_F1;
-static volatile LONG g_prof_keyed, g_prof_keyon;   /* F8 with --profile: sample only between presses */
-static volatile ULONGLONG g_close_at;   /* when the window was closed (GetTickCount64); 0 = not closed */
+static volatile LONG g_prof_keyed, g_prof_keyon;
+static volatile ULONGLONG g_close_at;
 
-/* Keys for the menu only: the hotkey, and Escape/Backspace as Back. */
 static uint32_t host_key(WPARAM vk) {
     if (vk == g_menu_vk) return MI_TOGGLE;
     if (vk == VK_ESCAPE || vk == VK_BACK) return MI_BACK;
     return 0;
 }
 
-static int g_swap_oc;                       /* Circle <-> Cross (menu CIRCLE/CROSS, swap_circle_cross=) */
-static float g_rs_saved;                    /* menu CONTROLS > SENSITIVITY (rs_speed=; 0: not saved yet) */
-static int g_rs_on = 1;                     /* menu CONTROLS > RIGHT STICK (right_stick=on/off) */
-static int g_deadzone_pct;                  /* menu CONTROLS > STICK DEADZONE (stick_deadzone=, 0 = the game's own) */
-static int g_mouse_cam;                     /* menu CONTROLS > MOUSE CAMERA (mouse_camera=on/off) */
-static int g_psn_missions = 1;              /* menu MODS > AD HOC PSN MISSIONS (adhoc_psn_missions=on/off) */
-static char g_plugins_off[1024];            /* menu PLUGINS: the files switched off (plugins_off=a.dll|b.dll) */
-static int g_test_ticks, g_test_logic;      /* menu TESTS (test_tick_pacing= / test_30hz_logic=; framerate.c) */
-static int g_draw_dist;                     /* menu DRAW DISTANCE (draw_distance=far/normal; switches.txt 0) */
-static int g_vertex_arg = -1;               /* --vertex-work gpu|cpu (tests): over the ini */
-static int g_gpu_vertex = 1;                /* menu VERTEX WORK (vertex_work=gpu/cpu; psp_gpu_set_gpu_transform) */
+static int g_swap_oc;
+static float g_rs_saved;
+static int g_rs_on = 1;
+static int g_deadzone_pct;
+static int g_mouse_cam;
+static int g_psn_missions = 1;
+static char g_plugins_off[1024];
+static int g_test_ticks, g_test_logic;
+static int g_draw_dist;
+static int g_vertex_arg = -1;
+static int g_gpu_vertex = 1;
 
-/* Once per vblank: the DRAW DISTANCE switch (port/switches.txt, switch 0). The
- * cheat code it comes from is reported to corrupt the UI while saving, so
- * it stays off while the savedata utility runs and for 3 s after. */
 static void draw_dist_apply(void) {
     static uint64_t quiet_until;
     const uint64_t now = psp_sched_now_us();
@@ -502,10 +405,6 @@ static void draw_dist_apply(void) {
     }
 }
 
-/* The keys and mouse buttons bound to the PSP's controls (menu CONTROLS > KEYBOARD/MOUSE, key_*= in
- * psp2i_display.ini), KB_* order; 0 = none. Each key is bound to one control.
- * Defaults: arrows the D-pad, S/X/Z/A Triangle/Circle/Cross/Square, Q/W L/R,
- * Enter Start, Space Select, and the left stick on I/K/J/L (as the SDL host). */
 static const WPARAM KEY_DEFAULTS[KB_N] = { VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, 'S', 'X', 'Z', 'A', 'Q', 'W',
                                            VK_RETURN, VK_SPACE, 'I', 'K', 'J', 'L' };
 static const char *const KEY_INI[KB_N] = { "up", "down", "left", "right", "triangle", "circle", "cross", "square",
@@ -515,7 +414,6 @@ static const uint32_t KEY_PSP[KB_STICK_UP] = { 0x0010, 0x0040, 0x0080, 0x0020, 0
 static WPARAM g_bind[KB_N] = { VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, 'S', 'X', 'Z', 'A', 'Q', 'W',
                                VK_RETURN, VK_SPACE, 'I', 'K', 'J', 'L' };
 
-/* A key's name, as the menu and the ini show it (the menu font's characters). */
 static const struct { WPARAM vk; const char *name; } KEY_NAMES[] = {
     { VK_UP, "UP" }, { VK_DOWN, "DOWN" }, { VK_LEFT, "LEFT" }, { VK_RIGHT, "RIGHT" },
     { VK_RETURN, "ENTER" }, { VK_SPACE, "SPACE" }, { VK_TAB, "TAB" }, { VK_SHIFT, "SHIFT" },
@@ -537,7 +435,6 @@ static void key_name(WPARAM vk, char *out, size_t cap) {
         if (KEY_NAMES[i].vk == vk) { snprintf(out, cap, "%s", KEY_NAMES[i].name); return; }
     snprintf(out, cap, "KEY %02X", (unsigned)vk);
 }
-/* ... and back (any case); 0 for "none" or a name not known. */
 static WPARAM key_parse(const char *s) {
     char want[24];
     snprintf(want, sizeof want, "%s", s);
@@ -550,26 +447,22 @@ static WPARAM key_parse(const char *s) {
     }
     return 0;
 }
-/* The bound keys' names into the menu. */
 static void keys_to_menu(void) {
     for (int i = 0; i < KB_N; i++) key_name(g_bind[i], g_menu.key_name[i], sizeof g_menu.key_name[i]);
 }
 
-/* The left stick on the keyboard. Bits: 1 up, 2 down, 4 left, 8 right. */
 static unsigned g_kstick;
 static unsigned key_stick(WPARAM vk) {
     unsigned b = 0;
     for (int i = KB_STICK_UP; i < KB_N; i++) if (g_bind[i] == vk) b |= 1u << (i - KB_STICK_UP);
     return b;
 }
-/* The stick the keys hold, over the controllers' (centred: 128). */
 static void key_stick_apply(uint8_t *ax, uint8_t *ay) {
     if (!g_kstick) return;
     *ax = (uint8_t)(128 + 127 * (((g_kstick & 8) != 0) - ((g_kstick & 4) != 0)));
     *ay = (uint8_t)(128 + 127 * (((g_kstick & 2) != 0) - ((g_kstick & 1) != 0)));
 }
 
-/* The PSP buttons a key presses (CIRCLE/CROSS swapped exchanges those two). */
 static uint32_t key_bit(WPARAM vk) {
     uint32_t b = 0;
     for (int i = 0; i < KB_STICK_UP; i++) if (g_bind[i] == vk) b |= KEY_PSP[i];
@@ -577,10 +470,7 @@ static uint32_t key_bit(WPARAM vk) {
     return b;
 }
 
-/* KEYBOARD: a row waits for a key. Escape cancels; the menu's hotkey and
- * Backspace (the menu's Back) cannot be bound. The key leaves any other
- * control it was on, and every held key is let go (the mapping changed). */
-static int g_keys_save;                     /* a key was bound: the ini is saved with the menu's changes */
+static int g_keys_save;
 static int key_capture(WPARAM vk, int first) {
     if (!g_menu.open || !g_menu.key_wait) return 0;
     if (!first) return 1;
@@ -593,20 +483,16 @@ static int key_capture(WPARAM vk, int first) {
     g_kstick = 0;
     keys_to_menu();
     menu_key_done(&g_menu);
-    g_keys_save = 1;                                         /* saved with the menu's changes */
+    g_keys_save = 1;
     fprintf(stderr, "menu: key %s -> %s\n", g_menu.key_name[k], KEY_INI[k]);
     return 1;
 }
 
-/* The ad hoc prompt answered (r: 1 ok, -1 cancelled): the room password goes
- * to the password request, the rest to the host / join request. */
 static void jp_answered(int r) {
     if (g_jp.mode == JP_PASSWORD) adhoc_link_password_answer(r == 1, jp_pass(&g_jp));
     else adhoc_link_prompt_answer(r == 1, jp_addr(&g_jp), jp_port(&g_jp), jp_pass(&g_jp));
 }
 
-/* The window's messages, on the game thread (window_pump, from the window
- * thread's queue): keys, resizes, closing. */
 static void game_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     (void)h;
     if (g_cp.open && msg == WM_KEYDOWN) {
@@ -617,7 +503,6 @@ static void game_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (g_cp.open && (msg == WM_CHAR || msg == WM_KEYUP)) return;
     if (g_jp.open && (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP)) {
-        /* the join prompt takes the keyboard: typing, arrows, Enter, Esc */
         int r = 0;
         if (msg == WM_CHAR) r = jp_key(&g_jp, (int)wp);
         else if (msg == WM_KEYDOWN && wp == VK_UP) r = jp_key(&g_jp, 3);
@@ -627,13 +512,13 @@ static void game_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (msg) {
     case WM_KEYDOWN: {
-        const int first = !(lp & (1 << 30));                     /* not an auto-repeat */
-#ifndef PSP2I_PROD                                     /* test keys: not in the community build */
+        const int first = !(lp & (1 << 30));
+#ifndef PSP2I_PROD
         if (wp == VK_F12 && first) g_dump_key = 1;
-        if (wp == VK_F9 && first && g_menu_vk != VK_F9) { functrace_toggle(); return; }   /* function-activity recorder */
-        if (wp == VK_F7 && first && g_menu_vk != VK_F7) { rateaudit_start(); return; }    /* frame-rate audit */
-        if (wp == VK_F6 && first && g_menu_vk != VK_F6) { rateaudit_start_press(); return; }   /* press audit */
-        if (wp == VK_F8 && first && g_menu_vk != VK_F8) {                                      /* profile window */
+        if (wp == VK_F9 && first && g_menu_vk != VK_F9) { functrace_toggle(); return; }
+        if (wp == VK_F7 && first && g_menu_vk != VK_F7) { rateaudit_start(); return; }
+        if (wp == VK_F6 && first && g_menu_vk != VK_F6) { rateaudit_start_press(); return; }
+        if (wp == VK_F8 && first && g_menu_vk != VK_F8) {
             g_prof_keyed = 1;
             g_prof_keyon = !g_prof_keyon;
             fprintf(stderr, "profile: F8 -- sampling %s\n", g_prof_keyon ? "on" : "off");
@@ -651,19 +536,16 @@ static void game_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYUP:
         g_host_held &= ~host_key(wp); g_keys &= ~key_bit(wp); g_kstick &= ~key_stick(wp); ctrl_commit(); return;
     case WM_SYSKEYDOWN:
-        if (wp == VK_RETURN && (lp & (1 << 29))) {               /* Alt+Enter */
+        if (wp == VK_RETURN && (lp & (1 << 29))) {
             if (!(lp & (1 << 30))) g_alt_enter = 1;
             return;
         }
         break;
     case WM_SIZE: present_resized(); web_overlay_resize(); return;
-    case WM_CLOSE: return;                        /* done on the window thread */
+    case WM_CLOSE: return;
     }
 }
 
-/* The composed frame drawn with GDI, scaled with the aspect kept and black
- * bars -- the fallback when the GPU cannot present (present.c does this on
- * the GPU). */
 static void gdi_paint(void) {
     HDC dc = GetDC(g_wnd);
     if (!dc) return;
@@ -694,17 +576,6 @@ static void gdi_paint(void) {
     ReleaseDC(g_wnd, dc);
 }
 
-/* ---- the window thread ----------------------------------------------------
- *
- * The window belongs to a thread of its own that does nothing but answer
- * Windows. The game thread can be busy for seconds at a time -- a DNS lookup
- * for one of the game's network requests, the movie decoder's download, a
- * long load -- and a window whose thread reads no messages for 5 s is marked
- * "Not Responding" (its title says so, and it greys out). The window thread
- * queues what the game acts on (keys, text, resizes, closing) and the game
- * thread handles it at each vblank (window_pump), as it did the messages
- * themselves before. Closing hides the window and stops the game at once,
- * and ends the process after 10 s if the game is stuck. */
 typedef struct { UINT msg; WPARAM wp; LPARAM lp; } win_msg;
 #define WIN_QUEUE 512
 static win_msg g_winq[WIN_QUEUE];
@@ -720,22 +591,13 @@ static void winq_push(UINT msg, WPARAM wp, LPARAM lp) {
     LeaveCriticalSection(&g_winq_lock);
 }
 
-/* MOUSE CAMERA. The window thread reads the mouse's raw movement (WM_INPUT:
- * counts, not the cursor -- it never stops at the screen's edge) and, while
- * the game thread asks (WM_APP_MOUSECAP: on, the game playing; off, the menu
- * or the website open), holds the cursor: hidden, kept in the window.
- * Losing focus lets it go; coming back takes it again. */
 #define WM_APP_MOUSECAP (WM_APP + 7)
-/* Make the window the active one, from its own thread (window_open). It is
- * created on the window thread but first shown from the game's thread, and
- * Windows does not activate a window shown from another thread: the game came
- * up on screen without ever being the active window, so Alt+Tab listed it
- * last (the list goes by when each window was last active). */
+
 #define WM_APP_ACTIVATE (WM_APP + 8)
-static volatile LONG g_mouse_dx, g_mouse_dy;   /* movement since the game thread took it */
-static volatile LONG g_mouse_held;             /* the cursor is held (the movement counts) */
-static int g_mouse_want;                        /* (window thread) the game asks for it */
-static int g_sizemove;                          /* (window thread) the window is being moved / resized */
+static volatile LONG g_mouse_dx, g_mouse_dy;
+static volatile LONG g_mouse_held;
+static int g_mouse_want;
+static int g_sizemove;
 
 static void mouse_hold(HWND h, int on) {
     if (on) {
@@ -754,7 +616,6 @@ static void mouse_hold(HWND h, int on) {
     InterlockedExchange(&g_mouse_held, on);
 }
 
-/* The cursor is over the game (the client area), not the title bar or a border. */
 static int cursor_in_client(HWND h) {
     POINT pt;
     RECT r;
@@ -762,15 +623,12 @@ static int cursor_in_client(HWND h) {
     return PtInRect(&r, pt);
 }
 
-/* Hold the cursor now, if the game wants it and nothing else has the mouse:
- * not during a move / resize (the hold would pull the cursor, and the window
- * with it, into the client area), not while the window is in the background. */
 static void mouse_hold_if_wanted(HWND h) {
     if (g_mouse_want && !g_sizemove && GetForegroundWindow() == h && cursor_in_client(h)) mouse_hold(h, 1);
 }
 
 #define STUCK_TIMER 1
-static volatile LONG g_game_stopped;   /* the game loop has returned: the clean-up and report run (any length) */
+static volatile LONG g_game_stopped;
 static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_INPUT: {
@@ -781,7 +639,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             InterlockedExchangeAdd(&g_mouse_dx, ri.data.mouse.lLastX);
             InterlockedExchangeAdd(&g_mouse_dy, ri.data.mouse.lLastY);
         }
-        break;                                                    /* DefWindowProc frees it */
+        break;
     }
     case WM_APP_MOUSECAP:
         g_mouse_want = (int)wp;
@@ -789,9 +647,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (g_mouse_held) mouse_hold(h, 0);
         return 0;
     case WM_APP_ACTIVATE: {
-        /* The foreground thread's input attached while asking, so Windows
-         * lets this thread take the foreground (the console, or whatever
-         * started the game, has it at first). */
+
         const HWND fg = GetForegroundWindow();
         const DWORD me = GetCurrentThreadId(), ft = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
         const int attach = ft && ft != me && AttachThreadInput(me, ft, TRUE);
@@ -804,9 +660,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ACTIVATE:
-        /* Activated by a click on the title bar or a border: that click may
-         * start a drag, so the cursor stays free until the game is clicked
-         * or the drag ends over it. */
+
         if (LOWORD(wp) == WA_INACTIVE) { if (g_mouse_held) mouse_hold(h, 0); }
         else mouse_hold_if_wanted(h);
         break;
@@ -819,7 +673,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         mouse_hold_if_wanted(h);
         break;
     case WM_MOVE:
-        if (g_mouse_held && !g_sizemove) mouse_hold(h, 1);        /* moved some other way (keys, snap): clip to where it is */
+        if (g_mouse_held && !g_sizemove) mouse_hold(h, 1);
         break;
     case WM_SETCURSOR:
         if (g_mouse_held && LOWORD(lp) == HTCLIENT) { SetCursor(NULL); return TRUE; }
@@ -827,9 +681,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CHAR: case WM_KEYDOWN: case WM_KEYUP:
         winq_push(msg, wp, lp);
         return 0;
-    /* Mouse buttons go to the game thread as keys (VK_LBUTTON ..., bindable in
-     * CONTROLS > KEYBOARD); the window keeps the mouse while one is down, so
-     * a release outside it still arrives. */
+
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
     case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP: {
         const int down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
@@ -838,44 +690,43 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                         : msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP ? VK_MBUTTON
                         : GET_XBUTTON_WPARAM(wp) == XBUTTON2 ? VK_XBUTTON2 : VK_XBUTTON1;
         winq_push(down ? WM_KEYDOWN : WM_KEYUP, vk, 0);
-        if (down && !g_mouse_held) mouse_hold_if_wanted(h);       /* a click in the game takes the mouse back */
+        if (down && !g_mouse_held) mouse_hold_if_wanted(h);
         if (down) SetCapture(h);
         else if (!(GET_KEYSTATE_WPARAM(wp) & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) ReleaseCapture();
         return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP ? TRUE : 0;
     }
     case WM_SYSKEYDOWN:
-        if (wp == VK_RETURN && (lp & (1 << 29))) { winq_push(msg, wp, lp); return 0; }   /* Alt+Enter */
+        if (wp == VK_RETURN && (lp & (1 << 29))) { winq_push(msg, wp, lp); return 0; }
         break;
     case WM_SYSCHAR:
-        if (wp == '\r') return 0;                                 /* no beep for Alt+Enter */
+        if (wp == '\r') return 0;
         break;
     case WM_SIZE:
         if (g_mouse_held) mouse_hold(h, 1);
         winq_push(msg, wp, lp);
-        web_overlay_post(WEB_POST_RESIZE);     /* the game thread may be in the page's own loop */
+        web_overlay_post(WEB_POST_RESIZE);
         return 0;
-    case WM_ERASEBKGND: return 1;                                 /* the game draws it all */
-    case WM_PAINT: {                                              /* ... every vblank */
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(h, &ps);
         EndPaint(h, &ps);
         return 0;
     }
     case WM_CLOSE:
-        /* Gone at once: the game stops at its next check and the clean-up
-         * (report, devices, libraries) runs after, out of sight and silent. */
+
         if (!g_close_at) {
             g_close_at = GetTickCount64();
             ShowWindow(h, SW_HIDE);
             audio_set_master(0.0f);
             psp_request_exit();
             winq_push(msg, wp, lp);
-            web_overlay_post(WEB_POST_CLOSE);   /* the website page (LoadExec, below) */
+            web_overlay_post(WEB_POST_CLOSE);
             SetTimer(h, STUCK_TIMER, 10000, NULL);
         }
         return 0;
     case WM_TIMER:
-        if (wp == STUCK_TIMER && !g_game_stopped) TerminateProcess(GetCurrentProcess(), 1);   /* closed, and the game never stopped */
+        if (wp == STUCK_TIMER && !g_game_stopped) TerminateProcess(GetCurrentProcess(), 1);
         break;
     }
     return DefWindowProcA(h, msg, wp, lp);
@@ -891,7 +742,7 @@ static DWORD WINAPI window_thread(LPVOID arg) {
                           NULL, NULL, wc->hInstance, NULL);
     SetEvent(g_win_ready);
     if (!g_wnd) return 1;
-    {   /* the mouse's raw movement, for MOUSE CAMERA */
+    {
         RAWINPUTDEVICE rid = { 0x01, 0x02, 0, g_wnd };
         RegisterRawInputDevices(&rid, 1, sizeof rid);
     }
@@ -900,9 +751,6 @@ static DWORD WINAPI window_thread(LPVOID arg) {
     return 0;
 }
 
-/* Size the window for a RES_ mode (menu.h): a framed window with that client
- * size, shrunk (aspect kept) to fit the monitor's work area, or borderless
- * covering the whole monitor for RES_FULLSCREEN. */
 static void window_apply_res(int mode) {
     if (!g_wnd) return;
     if (IsZoomed(g_wnd) || IsIconic(g_wnd)) ShowWindow(g_wnd, SW_RESTORE);
@@ -920,7 +768,7 @@ static void window_apply_res(int mode) {
         const RECT wa = mi.rcWork;
         RECT r = { 0, 0, w, h };
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-        const int fw = (r.right - r.left) - w, fh = (r.bottom - r.top) - h;   /* frame */
+        const int fw = (r.right - r.left) - w, fh = (r.bottom - r.top) - h;
         const int aw = (wa.right - wa.left) - fw, ah = (wa.bottom - wa.top) - fh;
         if (w > aw || h > ah) {
             int x, y;
@@ -943,10 +791,8 @@ static void window_open(int res) {
     wc.lpszClassName = "psp2i";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    wc.style = CS_OWNDC;                                     /* OpenGL keeps the window's DC */
-    /* The exe's icon (resource 1, asset/icon.ico; compiled into the prod
-     * build): large for the taskbar and Alt+Tab, small for the title bar.
-     * Without the resource both are NULL and Windows' default stays. */
+    wc.style = CS_OWNDC;
+
     wc.hIcon = (HICON)LoadImageA(wc.hInstance, MAKEINTRESOURCEA(1), IMAGE_ICON,
                                  GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
     InitializeCriticalSection(&g_winq_lock);
@@ -960,23 +806,21 @@ static void window_open(int res) {
         if (sm_icon) SendMessageA(g_wnd, WM_SETICON, ICON_SMALL, (LPARAM)sm_icon);
     }
     window_apply_res(res);
-    PostMessageA(g_wnd, WM_APP_ACTIVATE, 0, 0);              /* active from its own thread (see WM_APP_ACTIVATE) */
+    PostMessageA(g_wnd, WM_APP_ACTIVATE, 0, 0);
     const char *e = getenv("PSP2I_PRESENT");
     if (e && !strcmp(e, "gdi")) fprintf(stderr, "present: PSP2I_PRESENT=gdi, scaling with GDI\n");
-    else if (g_renderer != REN_GL) present_init(g_wnd);      /* OpenGL presents itself (window_show) */
+    else if (g_renderer != REN_GL) present_init(g_wnd);
 }
 
-/* The composed frame into the window on the GPU: 0, or nonzero for GDI. */
 static int window_show(void) {
     if (g_gl_window) {
         RECT rc;
         GetClientRect(g_wnd, &rc);
-        if (rc.right <= 0 || rc.bottom <= 0) return 0;      /* minimised */
+        if (rc.right <= 0 || rc.bottom <= 0) return 0;
         int x, y, w, h;
         present_fit(rc.right, rc.bottom, SCREEN_W, SCREEN_H, &x, &y, &w, &h);
         if ((g_rscale != RS_NATIVE || gl_ge_interp()) && !psp_ge_threaded()) {
-            /* RENDER SCALE: the game's frame from its scaled target, the overlay
-             * (menu, counters) drawn over it from a transparent layer */
+
             static uint32_t layer[SCREEN_W * SCREEN_H];
             memset(layer, 0, sizeof layer);
             menu_image li = { layer, SCREEN_W, SCREEN_H, 1 };
@@ -999,9 +843,9 @@ static int window_show(void) {
 }
 
 static void window_pump(void) {
-    MSG m;   /* the game thread's own windows: the web page, SDL's */
+    MSG m;
     while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); }
-    for (;;) {                                /* the game window's, from the window thread */
+    for (;;) {
         win_msg w;
         EnterCriticalSection(&g_winq_lock);
         const int have = g_winq_head != g_winq_tail;
@@ -1013,24 +857,20 @@ static void window_pump(void) {
 }
 #endif
 
-/* ---- the per-vblank hook --------------------------------------------------- */
-
 static int      g_headless;
 static double   g_seconds;
 static uint32_t g_capture_every;
 static char     g_capture_dir[512] = "captures";
 #define MAX_OVERLAY_SHOT 16
-static uint64_t g_overlay_shot[MAX_OVERLAY_SHOT];   /* --overlay-shot */
+static uint64_t g_overlay_shot[MAX_OVERLAY_SHOT];
 static int      g_noverlay_shot;
-static int      g_shot_by_flip;   /* --shot-by-flip: --overlay-shot numbers are display flips (game frames) */
+static int      g_shot_by_flip;
 
-/* Scripted input for headless runs: --press BUTTON@VBLANK[+FRAMES] holds a
- * button from that vblank for FRAMES vblanks (default 6). Repeatable. */
 #define MAX_PRESS 128
 static struct { uint32_t bits; uint64_t at, len; } g_press[MAX_PRESS];
 static int g_npress;
 static uint32_t g_script_bits;
-#define PRESS_MENU 0x80000000u             /* --press menu@...: the settings-menu hotkey, never the game's */
+#define PRESS_MENU 0x80000000u
 
 static int add_press(const char *spec) {
     static const struct { const char *name; uint32_t bit; } B[] = {
@@ -1053,13 +893,11 @@ static int add_press(const char *spec) {
     return -1;
 }
 
-/* --stick X,Y@VBLANK[+FRAMES]: hold the analog stick at PSP values X,Y
- * (0..255, 128 = centre) -- scripted analog input for headless tests. */
 #define MAX_STICK 32
 static struct { uint8_t x, y; uint64_t at, len; } g_stick[MAX_STICK];
 static int g_nstick;
-static int g_script_stick = -1;            /* index held now, -1 none */
-static struct { uint8_t x, y; uint64_t at, len; } g_rstick[MAX_STICK];   /* --rstick */
+static int g_script_stick = -1;
+static struct { uint8_t x, y; uint64_t at, len; } g_rstick[MAX_STICK];
 static int g_nrstick;
 
 static int add_stick(const char *spec) {
@@ -1073,17 +911,6 @@ static int add_stick(const char *spec) {
     return 0;
 }
 
-/* ---- input recording and replay -------------------------------------------------
- * PSP2I_INPUT_RECORD=FILE records what the game reads -- buttons and left stick
- * after the menu filter, and the camera stick -- whenever it changes, keyed by
- * game frame (display flip; the game reads input once per frame), plus the
- * frame-rate setting:
- *   fps 60                     at the start, and after every menu change
- *   F <flip> <buttons> <lx> <ly>   buttons in hex, sticks 0..255 (128 centre)
- *   R <flip> <rx> <ry>
- * --replay-input FILE plays such a file back: the same input on the same game
- * frame, so a route a player walked once can be re-run headless (fps from the
- * file unless --fps is given). */
 static FILE    *g_rec;
 static uint32_t g_rec_bits = 0xFFFFFFFFu;
 static uint8_t  g_rec_ax, g_rec_ay, g_rec_rx = 128, g_rec_ry = 128;
@@ -1122,7 +949,6 @@ static int      g_nrep, g_rep_pos, g_rep_on;
 static uint32_t g_rep_bits;
 static uint8_t  g_rep_ax = 128, g_rep_ay = 128, g_rep_rx = 128, g_rep_ry = 128;
 
-/* Load a recording; returns its first fps (0 if none), -1 on error. */
 static int replay_load(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) { fprintf(stderr, "input: cannot read the recording %s\n", path); return -1; }
@@ -1159,7 +985,7 @@ static void ctrl_commit(void);
 static void replay_step(void) {
     if (!g_rep_on) return;
     const uint64_t f = psp_display_flips();
-    {   /* PSP2I_FLIP_MARKS=N: the time every N game frames (tests compare a stretch of the route) */
+    {
         static long long every = -2;
         static uint64_t last;
         if (every == -2) { const char *e = getenv("PSP2I_FLIP_MARKS"); every = e ? atoll(e) : -1; }
@@ -1179,11 +1005,10 @@ static void replay_step(void) {
     if (g_rep_pos == g_nrep && g_nrep) {
         fprintf(stderr, "input: replay finished at game frame %llu (vblank %llu)\n",
                 (unsigned long long)f, (unsigned long long)psp_sched_vblank_count());
-        g_nrep = 0;                                       /* report once; the last state stays */
+        g_nrep = 0;
     }
 }
 
-/* --dump-ram-at VBLANK PATH (repeatable): guest RAM as a raw file. */
 #define MAX_RAMDUMP 8
 static struct { uint64_t at; char path[512]; } g_ramdump[MAX_RAMDUMP];
 static int g_nramdump;
@@ -1197,44 +1022,20 @@ static void dump_ram_now(uint64_t vb) {
     }
 }
 
-/* --log-floats ADDR COUNT EVERY: print COUNT floats at guest ADDR every
- * EVERY vblanks (e.g. a player position while testing movement). */
 static uint32_t g_logf_addr, g_logf_count, g_logf_every;
 
-/* A player joined after the start (adhoc_late_member): the host's own
- * client was told the party when it logged in, alone, and never hears of the
- * new member -- its member list (the bars at bottom left) misses them. Once
- * the late player has logged in to the host's server, the host's client is
- * sent the party again, by the game's own login step for a client in ad hoc
- * (0x08D1612C(room, client): the room's party info, C:10 S:05, sent to that
- * client), with the host's client (member slot 0: 0x08D1A3F4(room, 0)). When:
- * the late player's member slot is watched twice a second for its client
- * (0x08D1A3F4(room, slot) -- there once it has logged in); a second after it
- * appears, the refresh. Once more 40 s after the join, in case. */
 #define LATE_REFRESH_VB2 (40u * 60u)
 #define LATE_POLL_VB     30u
 static uint64_t g_late_refresh[2];
 static int g_late_slot = -1;
 
-/* "<name> has Joined" in the middle of the screen, with its sound, as PSN
- * mode shows it -- the game's own: the client's member handler (C:10 S:04,
- * 0x08A6D7E4) calls the member notice 0x08A71C1C(14, slot) -- code 14: the
- * game's message 66 with the member's name from the client's party table,
- * in the centre text window -- then plays sound 0x00390262
- * (0x08D5EE58(sound, 127, 1, 0)).
- * Shown on every player (host or not): the member list its game shows (the
- * bars) is its client's party table, *0x08ED5A28, 116-byte records from +44
- * (+2 type 0x12, +4 player number, +8 name UTF-16). A member that appears
- * there once the session has settled joined late (the host's refresh below
- * brings it to everyone already in). The first 10 s after the table appears
- * are the player's own login, with everyone already there: only recorded. */
 #define MEMBER_NOTICE   0x08A71C1Cu
 #define NOTICE_JOINED   14u
 #define PLAY_SE         0x08D5EE58u
 #define SE_JOINED       0x00390262u
 #define MEMBER_TABLE    0x08ED5A28u
 #define MEMBERS_SETTLE_US 10000000ull
-static int g_late_notice_slot;               /* the latest late player's slot (the host) */
+static int g_late_notice_slot;
 static struct { uint32_t table; uint64_t since; uint32_t sig[4]; } g_members;
 
 static uint32_t member_sig(uint32_t table, uint32_t slot) {
@@ -1245,7 +1046,7 @@ static uint32_t member_sig(uint32_t table, uint32_t slot) {
 }
 
 static void watch_members(void) {
-    const uint32_t table = psp_read32(0x08ED59D4u) == 1 ? psp_read32(MEMBER_TABLE) : 0;   /* ad hoc only */
+    const uint32_t table = psp_read32(0x08ED59D4u) == 1 ? psp_read32(MEMBER_TABLE) : 0;
     const uint64_t t = psp_sched_now_us();
     if (table != g_members.table) {
         memset(&g_members, 0, sizeof g_members);
@@ -1283,22 +1084,13 @@ static void adhoc_late_refresh(uint64_t vb) {
         g_late_refresh[k] = 0;
         const uint32_t room = psp_read32(0x08EE0FC0u);
         if (!room) continue;
-        /* Every member already in the session (the host's own client and the
-         * players'): clients learn the party only at their own login, so an
-         * earlier late player would miss this one too. The player who just
-         * joined has it already. */
+
         int sent = 0;
         for (uint32_t slot = 0; slot < 4; slot++) {
             if ((int)slot == g_late_notice_slot && slot > 0) continue;
             const uint32_t host = psp_sched_call_interrupt(0x08D1A3F4u, room, slot);
             if (!host) continue;
-            /* Only the party info (C:10 S:05) to that client, built as the
-             * login step builds it (0x08D1612C: 0x08D1D0B0(buf), 0x08D1720C(room,
-             * buf), then the header: 652 bytes, C 0x10, S 05, 3, the recipient's
-             * slot at +28; sent with the client's own method, vtable +44). The
-             * whole login step also sent the late player a member status
-             * (C:10 S:06) while it was still loading: its models stayed on the
-             * loading placeholder. */
+
             static uint32_t buf;
             if (!buf) buf = psp_sysmem_alloc(704, 1);
             const uint32_t vt = psp_read32(host), send = vt ? psp_read32(vt + 44) : 0;
@@ -1310,7 +1102,7 @@ static void adhoc_late_refresh(uint64_t vb) {
             psp_write8(buf + 4, 0x10);
             psp_write8(buf + 5, 0x05);
             psp_write8(buf + 6, 3);
-            psp_write8(buf + 28, (uint8_t)slot);       /* the recipient */
+            psp_write8(buf + 28, (uint8_t)slot);
             psp_sched_call_interrupt(send, host, buf);
             sent++;
         }
@@ -1343,8 +1135,7 @@ static void apply_script(uint64_t vb) {
             ctrl_commit();
         }
     }
-    /* PSP2I_PRESS_FILE=<file>: the buttons named in it are pressed now (tests
-     * driving a running game); the file is deleted once read. */
+
     static const char *press_file = (const char *)1;
     if (press_file == (const char *)1) press_file = getenv("PSP2I_PRESS_FILE");
     if (press_file && vb % 15 == 0) {
@@ -1353,9 +1144,9 @@ static void apply_script(uint64_t vb) {
             char word[32], spec[64];
             uint64_t at = vb + 2;
             while (fscanf(pf, "%31s", word) == 1) {
-                if (!strcmp(word, "trace")) { psp_hle_trace_for(10000); continue; }   /* every firmware call, 10 s */
-                if (!strcmp(word, "functrace")) { functrace_toggle(); continue; }     /* as F9 (trace build) */
-                if (!strcmp(word, "dumpram")) {                                       /* RAM now, beside the press file */
+                if (!strcmp(word, "trace")) { psp_hle_trace_for(10000); continue; }
+                if (!strcmp(word, "functrace")) { functrace_toggle(); continue; }
+                if (!strcmp(word, "dumpram")) {
                     char path[600];
                     snprintf(path, sizeof path, "%s.ram_%llu.bin", press_file, (unsigned long long)vb);
                     FILE *f = fopen(path, "wb");
@@ -1383,9 +1174,6 @@ static void apply_script(uint64_t vb) {
     }
 }
 
-/* What the game reads: keyboard, SDL controllers and the --press script
- * combined. Buttons are OR-ed; the analog stick comes from the controllers
- * (centred when none is deflected). */
 static int      g_sdl_on;
 static uint32_t g_pad_bits;
 static uint8_t  g_pad_ax = 128, g_pad_ay = 128;
@@ -1401,8 +1189,7 @@ static void ctrl_commit(void) {
 #endif
     if (g_script_stick >= 0) { ax = g_stick[g_script_stick].x; ay = g_stick[g_script_stick].y; }
     if (g_rep_on) { bits |= g_rep_bits; ax = g_rep_ax; ay = g_rep_ay; }
-    /* The settings menu takes all input while open (menu_filter_game), and
-     * the join prompt while it asks. */
+
     bits = menu_filter_game(&g_menu, bits & ~PRESS_MENU);
     if (g_menu.open) ax = ay = 128;
     if (g_jp.open || g_cp.open) { bits = 0; ax = ay = 128; }
@@ -1410,40 +1197,32 @@ static void ctrl_commit(void) {
     psp_ctrl_set(bits, ax, ay);
 }
 
-/* PSP buttons as menu inputs (menu_inputs_from_psp: Circle accepts, Cross
- * goes back, as in the game), plus the scripted hotkey. */
 static uint32_t menu_inputs(uint32_t psp, uint8_t ax, uint8_t ay) {
     return menu_inputs_from_psp(psp, ax, ay) | ((psp & PRESS_MENU) ? MI_TOGGLE : 0);
 }
 
-/* The window size (menu RESOLUTION), kept in psp2i_display.ini next to the exe:
- *   resolution=1920x1080      (or 960x544 ... 3840x2160, fullscreen) */
 static char g_display_ini[600];
-static int  g_last_windowed = RES_DEFAULT;  /* where Alt+Enter returns from fullscreen */
+static int  g_last_windowed = RES_DEFAULT;
 
-static int g_res_saved = RES_DEFAULT;       /* what psp2i_display.ini holds */
+static int g_res_saved = RES_DEFAULT;
 static int g_ren_saved = REN_D3D11;
-static int g_rscale_saved = RS_NATIVE;      /* RENDER SCALE (render_scale=; used from the next start) */
-static int g_fps_saved;                     /* FRAME RATE (frame_rate=; 0 = none saved): the start's, unless --fps */
+static int g_rscale_saved = RS_NATIVE;
+static int g_fps_saved;
 static int g_vol_saved[VOL_N] = { VOL_STEPS, VOL_STEPS, VOL_STEPS };
 static int g_att_saved = ATT_DEFAULT;
-/* How far each kind of sound drops while other programs play sound, dB:
- * effects (aggressive), spoken voice (medium), music (slight). */
+
 enum { ATT_EFFECTS, ATT_VOICE, ATT_MUSIC, ATT_KINDS };
 static int g_att_db[ATT_KINDS] = { -20, -12, -4 };
 static const char *const ATT_INI[ATT_KINDS] = { "attenuation_effects_db=", "attenuation_voice_db=", "attenuation_music_db=" };
 static int att_db_parse(const char *s) { const int v = atoi(s); return v > 0 ? 0 : v < -60 ? -60 : v; }
-static int g_openh264 = 1;                  /* fetch Cisco's OpenH264 for movies (h264_openh264.c) */
-static char g_font_key[260] = "system";     /* the game's text font (font_win.h): system, psp, or a file in fonts/ */
-/* "Open website" (the disc's browser.prx opened this in the PSP browser). */
+static int g_openh264 = 1;
+static char g_font_key[260] = "system";
 #define WEBSITE_DEFAULT "http://www.psp2infinity.jp/psp/"
 static char g_website_url[512] = WEBSITE_DEFAULT;
-/* Ad hoc play (adhoc_link.c): the last host address typed, the port, this player's name. */
 static char g_adhoc_addr[256] = "";
 static int  g_adhoc_port = 27321;
 static char g_adhoc_name[32] = "PLAYER";
 
-/* "80" -> 8 tenths (0..100, rounded to 10%). */
 static int vol_parse(const char *s) {
     const int v = atoi(s);
     return v < 0 ? 0 : v > 100 ? VOL_STEPS : (v + 5) / 10;
@@ -1451,7 +1230,6 @@ static int vol_parse(const char *s) {
 
 static void display_save(int res);
 
-/* adhoc_link.c: the address and port the player chose, kept for next time. */
 static void adhoc_chosen(const char *addr, int port) {
     snprintf(g_adhoc_addr, sizeof g_adhoc_addr, "%s", addr ? addr : "");
     if (port > 0 && port < 65536) g_adhoc_port = port;
@@ -1477,7 +1255,7 @@ static int display_load(void) {
         else if (!strncmp(line, "master_volume=", 14)) g_vol_saved[VOL_MASTER] = vol_parse(line + 14);
         else if (!strncmp(line, "music_volume=", 13))  g_vol_saved[VOL_MUSIC] = vol_parse(line + 13);
         else if (!strncmp(line, "sfx_volume=", 11))    g_vol_saved[VOL_SFX] = vol_parse(line + 11);
-        else if (!strncmp(line, "attenuation=", 12))   /* on / off (older files: -6db.. = on, 0 = off) */
+        else if (!strncmp(line, "attenuation=", 12))
             g_att_saved = !strncmp(line + 12, "on", 2) || atoi(line + 12) < 0 ? ATT_ON : ATT_OFF;
         else if (!strncmp(line, ATT_INI[ATT_EFFECTS], strlen(ATT_INI[ATT_EFFECTS]))) g_att_db[ATT_EFFECTS] = att_db_parse(line + strlen(ATT_INI[ATT_EFFECTS]));
         else if (!strncmp(line, ATT_INI[ATT_VOICE], strlen(ATT_INI[ATT_VOICE])))     g_att_db[ATT_VOICE] = att_db_parse(line + strlen(ATT_INI[ATT_VOICE]));
@@ -1611,8 +1389,6 @@ static void display_set(int res) {
     fprintf(stderr, "menu: resolution %s (saved)\n", menu_res_name(res));
 }
 
-/* Volumes and attenuation to where they act: the device output (master and
- * attenuation, audio_sdl.c), the music decoder and the sound-effect mixer. */
 static void audio_apply(void) {
     audio_set_master((float)g_vol_saved[VOL_MASTER] / VOL_STEPS);
     atrac_at3_set_gain((float)g_vol_saved[VOL_MUSIC] / VOL_STEPS);
@@ -1620,7 +1396,6 @@ static void audio_apply(void) {
     audio_set_attenuation(g_att_saved == ATT_ON, g_att_db[ATT_EFFECTS], g_att_db[ATT_VOICE], g_att_db[ATT_MUSIC]);
 }
 
-/* Once per vblank: the menu reads the raw input (the game's is filtered). */
 static void menu_step(void) {
     uint32_t psp = g_script_bits | g_pad_bits, latched = g_host_latched;
 #ifdef _WIN32
@@ -1647,21 +1422,19 @@ static void menu_step(void) {
                   | ((held | latched) & MI_LEFT ? PSP2I_BTN_LEFT : 0) | ((held | latched) & MI_RIGHT ? PSP2I_BTN_RIGHT : 0)
                   | ((held | latched) & MI_CONFIRM ? PSP2I_BTN_CONFIRM : 0) | ((held | latched) & MI_BACK ? PSP2I_BTN_BACK : 0));
 
-    /* The ad hoc join prompt: opened when the link asks for the host's
-     * address; while open it takes the menu inputs and the menu waits. */
 #ifdef _WIN32
     {
         char asked[256];
         int host = 0, port = 0;
         if (!g_jp.open && adhoc_link_prompt_wanted(&host, asked, sizeof asked, &port)) {
-            if (host && plugins_option("adhoc.auto_host")) {   /* a plugin hosts without the question */
+            if (host && plugins_option("adhoc.auto_host")) {
                 adhoc_link_prompt_answer(1, asked, port > 0 ? port : g_adhoc_port, NULL);
                 fprintf(stderr, "adhoc: hosting on port %d without the prompt (a plugin's adhoc.auto_host)\n", port > 0 ? port : g_adhoc_port);
             } else { jp_open(&g_jp, host, asked, port); ctrl_commit(); }
         }
-        int wrong = 0;                              /* a joiner: the host's room has a password */
+        int wrong = 0;
         if (!g_jp.open && adhoc_link_password_wanted(&wrong)) { jp_open_password(&g_jp, wrong); ctrl_commit(); }
-        if (!g_jp.open && !g_cp.open) {             /* a joiner: the host's plugins, before joining */
+        if (!g_jp.open && !g_cp.open) {
             const int n = adhoc_link_plugins_wanted(g_cp_lines, CP_BODY_MAX);
             if (n > 0) {
                 const char *lines[CP_BODY_MAX];
@@ -1674,7 +1447,7 @@ static void menu_step(void) {
             }
         }
     }
-    if (!g_cp.open && !g_jp.open) {             /* a plugin's question (api->ask) */
+    if (!g_cp.open && !g_jp.open) {
         const char *t, *o1, *d1, *o2, *d2;
         int who;
         if (plugins_ask_next(&who, &t, &o1, &d1, &o2, &d2)) {
@@ -1700,7 +1473,7 @@ static void menu_step(void) {
     if (fx & MFX_FPS_CHANGED) {
         fps_choose(g_menu.fps);
         rec_fps(g_menu.fps);
-        g_fps_saved = g_menu.fps;                   /* kept for the next start */
+        g_fps_saved = g_menu.fps;
         if (!g_headless) display_save(g_res_saved);
         fprintf(stderr, "menu: frame rate %d fps%s\n", g_menu.fps,
                 g_menu.fps >= 60 && g_interp ? " (interpolation: the game at half that, a blended frame between)" : " (the game at that rate)");
@@ -1751,22 +1524,19 @@ static void menu_step(void) {
         fprintf(stderr, "menu: font %s (saved; text drawn from now on)\n", g_font_key);
     }
     if (fx & MFX_SHOW_FPS) fprintf(stderr, "menu: FPS counter %s\n", g_menu.show_fps ? "on" : "off");
-    if (fx & MFX_LOAD_MODELS) {         /* used as models load: from the next area */
+    if (fx & MFX_LOAD_MODELS) {
         g_load_models = g_menu.load_models;
         modelx_set_load(g_load_models);
         if (!g_headless) display_save(g_res_saved);
     }
-    if (fx & MFX_EXTRACT) {             /* EXTRACT MODELS: the loaded models to Data/<group>/ */
+    if (fx & MFX_EXTRACT) {
         char dir[600];
         exe_dir(dir, sizeof dir);
         snprintf(g_menu.model_note, sizeof g_menu.model_note, "WORKING...");
         modelx_extract(dir, g_menu.model_note, sizeof g_menu.model_note);
     }
     if (fx & MFX_QUIT) {
-        /* QUIT GAME: gone at once and silent; the game stops at its next
-         * check, the report and the profile are written in full out of sight
-         * (no time limit, unlike closing the window), then the process ends
-         * (see the end of main). */
+
         g_quit_at = psp_sched_now_us() ? psp_sched_now_us() : 1;
         audio_set_master(0.0f);
 #ifdef _WIN32
@@ -1842,14 +1612,13 @@ static void menu_step(void) {
     if (fx & (MFX_OPENED | MFX_CLOSED)) {
         fprintf(stderr, "menu: %s at vblank %llu\n", (fx & MFX_OPENED) ? "opened" : "closed",
                 (unsigned long long)psp_sched_vblank_count());
-        ctrl_commit();                     /* take or give back the game's input now */
+        ctrl_commit();
     }
 }
 
 #ifdef _WIN32
-/* MOUSE CAMERA, once per vblank: ask the window thread to hold the cursor
- * while the game is being played, and hand the movement to the camera. */
-static int g_mousecap_asked = -1;          /* what the window thread was last asked (loadexec_host resets it) */
+
+static int g_mousecap_asked = -1;
 static void mouse_camera_step(void) {
     static uint64_t last_us;
     const int want = g_menu.mouse_cam && !g_menu.open && !g_headless;
@@ -1862,8 +1631,6 @@ static void mouse_camera_step(void) {
 }
 #endif
 
-/* The right stick for the camera (camera.c): SDL, or --rstick in scripts;
- * centred while the settings menu is open or the stick is turned off there. */
 static void update_camera_stick(uint64_t vb) {
     uint8_t rx = 128, ry = 128;
     if (g_sdl_on) { input_sdl_right_stick(&rx, &ry); stick_deadzone(&rx, &ry, g_deadzone_pct); }
@@ -1873,21 +1640,15 @@ static void update_camera_stick(uint64_t vb) {
     for (int i = 0; i < g_nrstick; i++)
         if (vb >= g_rstick[i].at && vb < g_rstick[i].at + g_rstick[i].len) { rx = g_rstick[i].x; ry = g_rstick[i].y; }
     if (g_rep_on) { rx = g_rep_rx; ry = g_rep_ry; }
-    if (g_menu.open || !g_menu.rs_on) rx = ry = 128;      /* the menu's RIGHT STICK off: no camera */
+    if (g_menu.open || !g_menu.rs_on) rx = ry = 128;
     if (!g_rep_on) rec_cam(rx, ry);
     camera_set_stick(rx, ry);
 }
 
-/* A player joining after the start (adhoc.c keeps the room open): PSP2i
- * keeps its party's addresses in two lists, both built once when the party
- * starts -- the ad hoc layer's members (count 0x08EDAD40, 8-byte entries
- * from 0x08EDAD44; set by 0x08B87F4C) and the main server's copy, which the
- * client login checks (count 0x08EE0FF4, entries from 0x08EE0FF8; filled by
- * 0x08B87FA4 at 0x08D2F074). The player is added to both, up to 4. */
 static void remove_party_mac(uint32_t count_at, uint32_t list_at, const uint8_t mac[6]) {
     uint32_t n = psp_read32(count_at);
     if (n > 4) n = 4;
-    for (uint32_t i = 1; i < n; i++) {                     /* entry 0 is the host */
+    for (uint32_t i = 1; i < n; i++) {
         int same = 1;
         for (int b = 0; b < 6; b++) same &= psp_read8(list_at + i * 8 + (uint32_t)b) == mac[b];
         if (!same) continue;
@@ -1910,12 +1671,6 @@ static void add_party_mac(uint32_t count_at, uint32_t list_at, const uint8_t mac
     psp_write32(count_at, n + 1);
 }
 
-/* The party itself, as the host's game keeps it (its last party data, the
- * same layout it sends the players): 0x08EDAF2C the most players (4),
- * 0x08EDAF30 the member count, 0x08EDAF34 the type (1: started), 0x08EDAF38
- * the count again, then 180-byte entries from 0x08EDAF3C -- the host first,
- * each the data its player's JOIN carried (the MAC at +2). Found by
- * comparing the host's RAM in a party formed normally with one joined late. */
 #define PARTY_COUNT   0x08EDAF30u
 #define PARTY_COUNT2  0x08EDAF38u
 #define PARTY_ENTRIES 0x08EDAF3Cu
@@ -1951,13 +1706,6 @@ static void party_entry_remove(const uint8_t mac[6]) {
     }
 }
 
-/* PSN-only missions in ad hoc: the quest scripts ask system.is_infra_mode
- * (0x08957690: the "online and in PSN mode" test, 0x08ACFB4C, handed to the
- * script by 0x08D341AC) before offering them. In ad hoc (the game's mode
- * word 0x08ED59D4 = 1) the script is told yes; the mode itself stays ad hoc,
- * so the game's networking keeps its ad hoc paths. Other modes ask the game
- * as before, and so does ad hoc with the menu's AD HOC PSN MISSIONS off. (The idea of a community cheat code the user supplied, which
- * forces the same answer in every mode.) */
 #define FN_IS_INFRA_MODE  0x08957690u
 #define FN_SCRIPT_RETURN  0x08D341ACu
 #define GAME_MODE_WORD    0x08ED59D4u
@@ -1973,24 +1721,16 @@ static void adhoc_late_member(const uint8_t mac[6], int joined, const uint8_t *j
         add_party_mac(0x08EDAD40u, 0x08EDAD44u, mac);
         add_party_mac(0x08EE0FF4u, 0x08EE0FF8u, mac);
         party_entry_add(mac, join, joinlen);
-        g_late_slot = (int)psp_read32(PARTY_COUNT) - 1;     /* its party entry, just added */
+        g_late_slot = (int)psp_read32(PARTY_COUNT) - 1;
         g_late_notice_slot = g_late_slot;
         g_late_refresh[1] = psp_sched_vblank_count() + LATE_REFRESH_VB2;
-        /* The host's server builds its member slots (260 bytes each, players
-         * 1000 + i) from that party once, when the session starts
-         * (0x08D15F94, called at 0x08D15734 with the object at 0x08EE0FC0):
-         * built again here, with the late player in it. */
+
         const uint32_t room = psp_read32(0x08EE0FC0u);
         if (room) {
             psp_sched_call_interrupt(0x08D15F94u, room, 0);
             gamelog_note("[adhoc] the host's member slots rebuilt (0x08D15F94, room 0x%08X)", room);
         }
-        /* Still missing: the host's party display (the bars at bottom left)
-         * reads a table at *0x08ED5A28 (vtable 0x08E391B8, 116-byte records
-         * from +44, slot asked by 0x08A71298) that is filled once, when the
-         * session starts; its filler is not found yet. 0x08B30798 is NOT it
-         * (it fills the party controller's own object, vtable 0x08E44920,
-         * records from +32): called on this table it wrote garbage. */
+
     } else {
         remove_party_mac(0x08EDAD40u, 0x08EDAD44u, mac);
         remove_party_mac(0x08EE0FF4u, 0x08EE0FF8u, mac);
@@ -2007,7 +1747,7 @@ static void poll_controllers(void) {
     uint8_t ax, ay;
     input_sdl_poll(&b, &ax, &ay);
 #ifdef _WIN32
-    if (adhoc_link_pad(b)) { b = 0; ax = ay = 128; }    /* the Host / Join window has the controller */
+    if (adhoc_link_pad(b)) { b = 0; ax = ay = 128; }
 #endif
     stick_deadzone(&ax, &ay, g_deadzone_pct);
     if (b != g_pad_bits || ax != g_pad_ax || ay != g_pad_ay) {
@@ -2016,17 +1756,12 @@ static void poll_controllers(void) {
     }
 }
 
-/* Frame-rate measurement: the game's frames are its framebuffer flips, sampled
- * over windows of 60 vblanks (about one second of host time). */
 #define FPS_MAX_WIN 4096
 static double   g_fps_win[FPS_MAX_WIN];
 static int      g_fps_n;
 static uint64_t g_fps_last_flips, g_fps_last_us;
 static int      g_fps_log = -1;
 
-/* Once a minute, one "perf:" line in game_log.txt: frame rate, frame busy
- * times, GE and idle share and the process's memory over that minute -- so
- * slowdowns that only come in long sessions show what grew with them. */
 static void perf_minute(double fps) {
     static double sum, mn = 1e9;
     static int n;
@@ -2044,7 +1779,7 @@ static void perf_minute(double fps) {
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) mb = (double)pmc.PagefileUsage / (1024.0 * 1024.0);
 #endif
     char ge_line[300] = "";
-    {   /* the GE thread: what the game waited for it (all, of which VRAM accesses), its host work */
+    {
         static uint64_t lw, lwu, lj, lvn, lvu;
         uint64_t w, wu, j, vn, vu;
         char top[96];
@@ -2094,7 +1829,6 @@ static void sample_fps(uint64_t vb) {
 }
 
 static void report_fps(void) {
-    /* Skip the first 5 windows (boot, logos) when summarising steady state. */
     int from = g_fps_n > 10 ? 5 : 0, n = 0, below = 0;
     double sum = 0, mn = 1e9;
     for (int i = from; i < g_fps_n; i++) {
@@ -2117,7 +1851,6 @@ static void report_fps(void) {
                 (unsigned long long)fb[0], (unsigned long long)fb[1], (unsigned long long)fb[2],
                 (unsigned long long)fb[3], (unsigned long long)fb[4], (unsigned long long)fb[5]);
     }
-    /* For PSP2I_GE_DUMP_FLIP / --watch-from-flip, which count flips. */
     fprintf(stderr, "  display flips       %llu at vblank %llu\n",
             (unsigned long long)psp_display_flips(), (unsigned long long)psp_sched_vblank_count());
     fprintf(stderr, "  host time          GE lists %.1f%%, of which rasterizing %.1f%%; idle %.1f%%\n",
@@ -2127,8 +1860,7 @@ static void report_fps(void) {
 
 static uint32_t g_watch_late_addr;
 static uint64_t g_watch_late_flip;
-/* --find-word VALUE VBLANK: list every RAM word equal to VALUE at that vblank
- * (to find where the game keeps a pointer before watching it). */
+
 static uint32_t g_find_value;
 static uint64_t g_find_vblank;
 static void find_word(void) {
@@ -2157,8 +1889,6 @@ static int dir_exists(const char *p) {
 #endif
 }
 
-/* The first *.iso next to the exe, in the root, or in the root's parent
- * (FinalBuild keeps the root at ..\GameData, the image beside it). */
 static void find_iso(const char *dir, const char *root, char *out, size_t cap) {
 #ifdef _WIN32
     char parent[700];
@@ -2179,8 +1909,6 @@ static void find_iso(const char *dir, const char *root, char *out, size_t cap) {
 #endif
 }
 
-/* F12: the displayed frame as dumps/frame_<vblank>.ppm and every draw of the
- * next frame as dumps/draws_<vblank>.txt, next to the exe. */
 static void take_dump(uint64_t vb) {
     char dir[600], path[700];
     exe_dir(dir, sizeof dir);
@@ -2189,7 +1917,7 @@ static void take_dump(uint64_t vb) {
     snprintf(path, sizeof path, "%s/dumps/frame_%06llu.ppm", dir, (unsigned long long)vb);
     psp_display_capture(path);
     fprintf(stderr, "dump: F12 at vblank %llu -> %s\n", (unsigned long long)vb, path);
-    if (g_renderer == REN_GL) {                  /* and the next 4 frames as shown (120: blended ones too) */
+    if (g_renderer == REN_GL) {
         snprintf(path, sizeof path, "%s/dumps/shown_%06llu", dir, (unsigned long long)vb);
         gl_platform_shot(path, 4);
     }
@@ -2197,25 +1925,12 @@ static void take_dump(uint64_t vb) {
     psp_gpu_dump_next_frame(path);
 }
 
-/* --profile-from / --profile-to VBLANK: sample only inside that window.
- * Never before the first vblank: the call-stack unwinder takes the loader's
- * function-table lock, and suspending the game thread while it loads a DLL
- * (D3D, SDL, FFmpeg all load before the scheduler starts) deadlocks. */
 static volatile LONG g_prof_on = 0;
 static uint64_t g_prof_from, g_prof_to;
 
-/* ---- interpolation: 60 / 120 FPS from the game at 30 / 60, a blended frame between (gl_ge.c) ----
- * The game runs at its own 30 (no frame-rate-dependent logic above it); each
- * game frame is shown as 2 pictures at 60 FPS (halfway from the frame before,
- * then the frame) or 4 at 120 (1/4, 1/2, 3/4, the frame). The emulated
- * display refreshes at 60, a game frame lasting 2 vblanks; at 120 the
- * pictures between come at the vblanks and half way between them
- * (psp_sched_set_half_vblank_hook, which the game never sees). Needs the
- * OpenGL renderer drawing on the game's thread (no GE thread); otherwise the
- * game itself runs at 60 and each frame is shown once. */
-static int g_ip_want;                     /* blended pictures the menu's choice wants: 0, 1 (60) or 3 (120) */
-static int g_ip_step;                     /* the next picture of the game frame on screen: 1..n blended, n+1 the frame; 0 none due */
-static uint64_t g_shown;                  /* pictures put in the window (the FPS counter's second number) */
+static int g_ip_want;
+static int g_ip_step;
+static uint64_t g_shown;
 
 static int interp_possible(void) {
 #ifdef _WIN32
@@ -2225,9 +1940,6 @@ static int interp_possible(void) {
 #endif
 }
 
-/* The game's own frame rate for a menu choice: that rate; with interpolation
- * on (where it can run) half of it -- 60 from the game at 30, 120 from the
- * game at 60 -- with a blended frame between each two. */
 static int game_fps_of(int menu_fps) {
     if (menu_fps == FPS_120_EXPERIMENTAL) menu_fps = 120;
     if (menu_fps == FPS_60_EXPERIMENTAL) menu_fps = 60;
@@ -2242,17 +1954,12 @@ static void fps_choose(int menu_fps) {
     framerate_set(game_fps_of(menu_fps));
 }
 
-/* Pacing. The pictures of a game frame are spread over its length (measured
- * between flips): picture k is due at k-1 slots after the flip, slot = the
- * frame's length / (n + 1). The ticks they are shown at (vblank, half vblank)
- * come only when the game thread yields, so a late tick shows the picture its
- * time calls for (skipping one), never one behind. Counted for the log. */
-static uint64_t g_ip_t0;                  /* host time of the flip of the frame on screen (us) */
-static uint64_t g_ip_period = 33333;      /* a game frame's length, smoothed (us) */
-static int      g_ip_shown_pic;           /* this frame's pictures shown so far (n + 1 = the frame) */
+static uint64_t g_ip_t0;
+static uint64_t g_ip_period = 33333;
+static int      g_ip_shown_pic;
 static uint64_t g_ip_last_show;
-static uint64_t g_ipp_gap[6];             /* gaps between pictures: <4, 4-7, 7-10, 10-13, 13-20, >=20 ms */
-static uint64_t g_ipp_flip[3];            /* game frames: <30, 30-37, >=37 ms */
+static uint64_t g_ipp_gap[6];
+static uint64_t g_ipp_flip[3];
 static uint64_t g_ipp_skip, g_ipp_cut, g_ipp_max_gap;
 
 static void ip_note_show(void) {
@@ -2265,8 +1972,6 @@ static void ip_note_show(void) {
     g_ip_last_show = now;
 }
 
-/* The picture due now while interpolating: 1..n a blended one, 0 the frame
- * itself, -1 nothing new. new_frame: the game has just flipped. */
 static int ip_pick(int new_frame) {
     const int n = gl_ge_interp();
     if (!n) return -1;
@@ -2277,14 +1982,14 @@ static int ip_pick(int new_frame) {
             g_ipp_flip[d < 30000 ? 0 : d < 37000 ? 1 : 2]++;
             if (d > 20000 && d < 70000) g_ip_period = (g_ip_period * 7 + d) / 8;
         }
-        if (g_ip_step) g_ipp_cut++;                       /* the last frame's pictures were not all shown */
+        if (g_ip_step) g_ipp_cut++;
         g_ip_t0 = now;
         g_ip_shown_pic = 0;
         g_ip_step = 1;
     }
     if (!g_ip_step) return -1;
     const uint64_t slot = g_ip_period / (uint64_t)(n + 1);
-    int k = (int)((now - g_ip_t0 + slot / 2) / slot) + 1;  /* the picture its time calls for */
+    int k = (int)((now - g_ip_t0 + slot / 2) / slot) + 1;
     if (k <= g_ip_shown_pic) k = g_ip_shown_pic + 1;
     if (k > n + 1) k = n + 1;
     if (k > g_ip_shown_pic + 1) g_ipp_skip += (uint64_t)(k - g_ip_shown_pic - 1);
@@ -2325,12 +2030,12 @@ static void interp_update(uint64_t vb) {
         fprintf(stderr, "interp: interpolation needs the OpenGL renderer with ge_thread=off; the game runs at the frame rate chosen\n");
     }
     if (!g_ip_want) said_cannot = 0;
-    if (want && vb % 1800 == 0) {                           /* every 30 s */
+    if (want && vb % 1800 == 0) {
         char s[512];
         gl_ge_interp_stats(s, sizeof s);
         fprintf(stderr, "interp: %s\n", s);
     }
-    if (want && vb % 600 == 0) {                            /* every 10 s: how evenly the pictures came */
+    if (want && vb % 600 == 0) {
         fprintf(stderr, "interp pacing: gaps between pictures <4 ms %llu, 4-7 %llu, 7-10 %llu, 10-13 %llu, 13-20 %llu, >=20 %llu (longest %.1f ms); "
                         "game frames <30 ms %llu, 30-37 %llu, >=37 %llu (avg %.1f ms); pictures skipped as late %llu, frames cut short %llu\n",
                 (unsigned long long)g_ipp_gap[0], (unsigned long long)g_ipp_gap[1], (unsigned long long)g_ipp_gap[2],
@@ -2349,13 +2054,13 @@ static void on_vblank(void) {
     uint64_t vb = psp_sched_vblank_count();
     interp_update(vb);
     g_prof_on = g_prof_keyed ? g_prof_keyon : vb >= g_prof_from && (!g_prof_to || vb < g_prof_to);
-    {   /* PSP2I_DRAW_DUMP_AT=VBLANK: F12's dump at that vblank (scripted runs) */
+    {
         static long long at = -2;
         if (at == -2) { const char *e = getenv("PSP2I_DRAW_DUMP_AT"); at = e ? atoll(e) : -1; }
         if (at >= 0 && vb == (uint64_t)at) g_dump_key = 1;
     }
     if (g_dump_key) { g_dump_key = 0; take_dump(vb); }
-    {   /* PSP2I_EXTRACT_AT=VBLANK: EXTRACT MODELS at that vblank (scripted runs) */
+    {
         static long long at = -2;
         if (at == -2) { const char *e = getenv("PSP2I_EXTRACT_AT"); at = e ? atoll(e) : -1; }
         if (at >= 0 && vb == (uint64_t)at) {
@@ -2368,11 +2073,10 @@ static void on_vblank(void) {
     rateaudit_vblank();
 #endif
     draw_dist_apply();
-    modelx_vblank();                      /* LOAD MODELS: replaced textures not placed yet */
+    modelx_vblank();
     plugins_vblank();
     if (g_find_vblank && vb == g_find_vblank) find_word();
     if (g_watch_late_addr && psp_display_flips() >= g_watch_late_flip) {
-        /* --watch-from-flip: arm the write watch only once the game is there. */
         psp_mem_watch_write(g_watch_late_addr);
         g_watch_late_addr = 0;
     }
@@ -2383,11 +2087,7 @@ static void on_vblank(void) {
     fps_meter_sample(&g_fpsm, psp_sched_now_us(), psp_display_flips());
     fps_meter_sample(&g_shownm, psp_sched_now_us(), g_shown);
     sample_fps(vb);
-    /* The picture for the window. With D3D11 and the display buffer ahead of
-     * VRAM it comes from an asynchronous copy (d3d11_present: no stall, at
-     * most a vblank or two late); otherwise from VRAM. Done headless too, so
-     * benchmarks pay what a windowed run pays. Captures and F12 read VRAM,
-     * which psp_mem_ptr's access hook keeps exact. */
+
     int have_frame = 0;
     {
         uint32_t addr, stride, fmt;
@@ -2396,8 +2096,7 @@ static void on_vblank(void) {
         const int p = addr ? gpu_present(addr, stride, (int)fmt, g_frame, SCREEN_W, SCREEN_H) : 0;
         if (p == 1) have_frame = 1;
         if (p == 1 && getenv("PSP2I_PRESENT_VERIFY")) {
-            /* The asynchronous picture against VRAM made current (the access
-             * hook reads the same target back): they must match exactly. */
+
             static uint32_t keep[SCREEN_W * SCREEN_H];
             static uint64_t frames, bad_frames, bad_px;
             memcpy(keep, g_frame, sizeof keep);
@@ -2410,8 +2109,7 @@ static void on_vblank(void) {
                         (unsigned long long)frames, (unsigned long long)bad_frames, (unsigned long long)bad_px);
         }
         else if (p == 0 && !g_headless) {
-            /* From VRAM (130,000 reads): only for a new frame, or every 4th
-             * vblank for a picture the CPU changes without flipping. */
+
             static uint64_t grabbed_flip = (uint64_t)-1;
             const uint64_t fl = psp_display_flips();
             if (fl != grabbed_flip || (vb & 3) == 0) { grabbed_flip = fl; have_frame = grab_frame(); }
@@ -2422,14 +2120,11 @@ static void on_vblank(void) {
     if (!g_headless) {
         if (have_frame) g_have_frame = 1;
         if (g_have_frame) {
-            /* Shown again only when the composed picture changed (a new game
-             * frame, or the overlay: menu, counters): at 120 Hz most vblanks
-             * repeat the last frame, and each show is an upload and a swap. */
+
             static uint32_t shown[SCREEN_W * SCREEN_H];
             static int shown_ok;
             compose();
             if (!shown_ok || have_frame || g_ip_step || memcmp(shown, g_rgba, sizeof shown)) {
-                /* 60 / 120 FPS from 30: a game frame shown blended first, itself last */
                 const int pic = g_renderer == REN_GL ? ip_pick(have_frame) : -1;
                 if (pic > 0) gl_ge_show_twin(pic);
                 if (window_show() != 0) gdi_paint();
@@ -2441,7 +2136,7 @@ static void on_vblank(void) {
             }
         }
 #ifndef PSP2I_PROD
-        if ((vb % 30) == 0) {                                /* dev builds: progress in the title */
+        if ((vb % 30) == 0) {
             char title[160];
             snprintf(title, sizeof title, "PSP2i (recompiled) - vblank %llu, GE cmds %llu",
                      (unsigned long long)vb, (unsigned long long)psp_ge_command_count());
@@ -2454,7 +2149,7 @@ static void on_vblank(void) {
     for (int i = 0; i < g_noverlay_shot; i++) {
         const uint64_t at = g_shot_by_flip ? psp_display_flips() : vb;
         if (!g_overlay_shot[i] || g_overlay_shot[i] != at || !grab_frame()) continue;
-        g_overlay_shot[i] = 0;                                  /* once (a flip spans several vblanks) */
+        g_overlay_shot[i] = 0;
         compose();
         char path[700];
         snprintf(path, sizeof path, "%s/overlay_%06llu.ppm", g_capture_dir, (unsigned long long)at);
@@ -2473,8 +2168,7 @@ static void on_vblank(void) {
         char path[700];
         snprintf(path, sizeof path, "%s/frame_%06llu.ppm", g_capture_dir, (unsigned long long)vb);
         psp_display_capture(path);
-        /* PSP2I_CAPTURE_FB=ADDR: also capture a 512-wide 8888 buffer at ADDR
-         * (e.g. a game's off-screen scene target) as fb_<vblank>.ppm. */
+
         static const char *fbenv = (const char *)1;
         if (fbenv == (const char *)1) fbenv = getenv("PSP2I_CAPTURE_FB");
         if (fbenv) {
@@ -2498,8 +2192,6 @@ static void on_vblank(void) {
     if (g_seconds > 0 && psp_sched_now_us() >= (uint64_t)(g_seconds * 1e6)) psp_request_exit();
 }
 
-/* ---- report ---------------------------------------------------------------- */
-
 #ifdef _WIN32
 static void prof_report(void);
 #endif
@@ -2509,7 +2201,7 @@ static void report(void) {
     report_fps();
     camera_report(stderr);
 #ifndef PSP2I_PROD
-    lifetime_finish();                    /* logs/lifetimes.txt with the run's last seconds */
+    lifetime_finish();
 #endif
 #ifdef _WIN32
     d3d11_report(stderr);
@@ -2539,12 +2231,6 @@ static void report(void) {
     psp_sched_dump(stderr);
 }
 
-/* ---- sampling profiler (--profile) -------------------------------------------------
- *
- * A background thread suspends the game thread about every millisecond and
- * records its instruction pointer; at exit the samples are resolved to
- * function and source line through the PDB. Coarse, but it measures where the
- * time actually goes without instrumenting anything. */
 #ifdef _WIN32
 #define PROF_SLOTS (1 << 16)
 static struct { DWORD64 ip; uint32_t n; } g_prof[PROF_SLOTS];
@@ -2552,18 +2238,10 @@ static volatile LONG g_prof_run;
 static uint64_t g_prof_total;
 static HANDLE g_prof_target;
 
-/* Call stacks (x64 unwind data; the thread is suspended). Recompiled code
- * calls recompiled code directly, so the host stack is the game's call stack
- * too: "inclusive" counts every function on the stack once per sample (a
- * game function's whole subtree), and "outside the exe" attributes samples
- * that land in kernel waits, the D3D driver or the CRT to the nearest caller
- * in the exe -- which is what turns "ZwWaitForSingleObject 18%" into a
- * function of ours. */
 #define PROF_DEPTH 96
 typedef struct { DWORD64 ip; uint32_t n; } prof_slot;
 static prof_slot g_prof_incl[PROF_SLOTS], g_prof_wait[PROF_SLOTS];
-/* Leaf function and its caller, as (leaf ip, caller ip) pairs: who calls the
- * hot leaves (a CRT math routine says little without its caller). */
+
 static struct { DWORD64 leaf, caller, caller2; uint32_t n; } g_prof_pair[PROF_SLOTS];
 
 static void prof_pair(DWORD64 leaf, DWORD64 caller, DWORD64 caller2) {
@@ -2601,7 +2279,7 @@ static void prof_stack(CONTEXT *c) {
         }
         DWORD64 base = 0;
         PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ip, &base, NULL);
-        if (!fe) {                                 /* leaf: return address on top */
+        if (!fe) {
             c->Rip = *(DWORD64 *)c->Rsp;
             c->Rsp += 8;
         } else {
@@ -2696,7 +2374,7 @@ static void prof_report(void) {
     qsort(fn, (size_t)nfn, sizeof fn[0], prof_cmp);
     qsort(ln, (size_t)nln, sizeof ln[0], prof_cmp);
     fprintf(stderr, "  profile: %llu samples\n  top functions:\n", (unsigned long long)g_prof_total);
-    const char *topenv = getenv("PSP2I_PROF_TOP");              /* list length, default 25 */
+    const char *topenv = getenv("PSP2I_PROF_TOP");
     const int top = topenv && atoi(topenv) > 0 ? atoi(topenv) : 25;
     for (int i = 0; i < nfn && i < top; i++)
         fprintf(stderr, "    %5.1f%%  %s\n", 100.0 * fn[i].n / (double)g_prof_total, fn[i].name);
@@ -2704,7 +2382,6 @@ static void prof_report(void) {
     for (int i = 0; i < nln && i < 40; i++)
         fprintf(stderr, "    %5.1f%%  %s\n", 100.0 * ln[i].n / (double)g_prof_total, ln[i].name);
 
-    /* The stack tables, by function. */
     for (int pass = 0; pass < 2; pass++) {
         const prof_slot *t = pass ? g_prof_wait : g_prof_incl;
         nfn = 0;
@@ -2729,7 +2406,6 @@ static void prof_report(void) {
             fprintf(stderr, "    %5.1f%%  %s\n", 100.0 * fn[i].n / (double)g_prof_total, fn[i].name);
     }
 
-    /* Leaf <- caller, by function names. */
     nfn = 0;
     for (int i = 0; i < PROF_SLOTS; i++) {
         if (!g_prof_pair[i].leaf) continue;
@@ -2757,18 +2433,8 @@ static void prof_report(void) {
 }
 #endif
 
-/* The game functions on the host stack, innermost first, as PSP addresses:
- * recompiled functions call each other as C functions, so the host stack is
- * the game's call stack. "08B35014 < 08A88584 < ...". For logs that say
- * where in the game something happens. */
 #ifdef _WIN32
-/* Symbols for these logs, without stalling the game: DbgHelp is initialised
- * and the exe's 100 MB PDB loaded on a background thread at start
- * (sym_preload); until then stacks are simply left out. Each return address
- * is symbolized once and remembered (the same few repeat endlessly), and
- * DbgHelp, which is single-threaded, is only used under g_sym_lock: looking
- * up every frame of every logged stack on the game thread (the PDB loading on
- * the first) stuttered the game. */
+
 static volatile LONG     g_sym_ready;
 static CRITICAL_SECTION  g_sym_lock;
 
@@ -2783,7 +2449,7 @@ static DWORD WINAPI sym_preload(LPVOID arg) {
     si->SizeOfStruct = sizeof(SYMBOL_INFO);
     si->MaxNameLen = 255;
     DWORD64 d = 0;
-    SymFromAddr(proc, (DWORD64)(uintptr_t)&sym_preload, &d, si);   /* loads the exe's PDB now */
+    SymFromAddr(proc, (DWORD64)(uintptr_t)&sym_preload, &d, si);
     LeaveCriticalSection(&g_sym_lock);
     InterlockedExchange(&g_sym_ready, 1);
     return 0;
@@ -2795,8 +2461,6 @@ static void sym_start(void) {
     if (t) CloseHandle(t);
 }
 
-/* A return address -> 1 and *fn (a recompiled game function), 2 (the guest
- * thread's bottom: stop), 0 (anything else). Remembered per address. */
 #define SYM_CACHE 8192
 static struct { uintptr_t pc; uint32_t fn; uint8_t kind, used; } g_sym_cache[SYM_CACHE];
 
@@ -2828,7 +2492,7 @@ static int sym_kind(HANDLE proc, uintptr_t pc, uint32_t *fn) {
 
 int game_stack(char *out, size_t cap, int max_frames) {
     out[0] = '\0';
-    if (!InterlockedCompareExchange(&g_sym_ready, 0, 0)) return 0;   /* symbols still loading: no stack */
+    if (!InterlockedCompareExchange(&g_sym_ready, 0, 0)) return 0;
     HANDLE proc = GetCurrentProcess();
     void *frames[48];
     const USHORT n = CaptureStackBackTrace(1, 48, frames, NULL);
@@ -2841,8 +2505,7 @@ int game_stack(char *out, size_t cap, int max_frames) {
         const int kind = sym_kind(proc, (uintptr_t)frames[i], &a);
         if (kind == 2) break;
         if (kind == 1 && a != last) {
-            /* each function once: a state machine re-entering itself would
-             * otherwise fill the chain and hide its callers */
+
             int dup = 0;
             for (int j = 0; j < k && !dup; j++) dup = seen[j] == a;
             last = a;
@@ -2856,9 +2519,6 @@ int game_stack(char *out, size_t cap, int max_frames) {
     return k;
 }
 
-/* --watch hits in a release build: name the recompiled functions on the host
- * stack (the host stack is the game's call stack), innermost first. */
-/* The recompiled functions among `frames`, innermost first, as " name name ...". */
 static void stack_names(void *const *frames, USHORT n, char *line, size_t cap) {
     HANDLE proc = GetCurrentProcess();
     size_t len = 0;
@@ -2881,12 +2541,10 @@ static void stack_names(void *const *frames, USHORT n, char *line, size_t cap) {
     LeaveCriticalSection(&g_sym_lock);
 }
 
-/* Read-watch hits (psp_mem_watch_read): each distinct call stack once, with a
- * count every 600th repeat, so a reader that runs every frame stays readable. */
 static void read_watch_hit(uint32_t watched, uint32_t addr) {
     static struct { uint64_t key; uint32_t hits; } seen[64];
     static int nseen, busy;
-    if (busy) return;                      /* our own psp_read32 below reads the watched word */
+    if (busy) return;
     void *frames[16];
     const USHORT n = CaptureStackBackTrace(1, 16, frames, NULL);
     uint64_t key = watched;
@@ -2908,9 +2566,6 @@ static void read_watch_hit(uint32_t watched, uint32_t addr) {
     busy = 0;
 }
 
-/* Unmapped accesses (psp_mem_set_bad_hook): each distinct call stack once in
- * game_log.txt, with the address, so a null-pointer read in game code shows
- * which code does it. */
 static void bad_access_hit(uint32_t addr, int write, int width) {
     static struct { uint64_t key; uint32_t hits; } seen[48];
     static int nseen;
@@ -2932,15 +2587,11 @@ static void bad_access_hit(uint32_t addr, int write, int width) {
                  (unsigned long long)psp_sched_vblank_count(), k, line);
 }
 
-/* PSP2I_TRACE_VALUE=V (PSP2I_TRACE_FROM=vblank): every distinct stack that
- * writes a word whose low 24 bits are V -- e.g. a colour going into a display
- * list, to find the code that computes it. Dev runs only (every write is
- * checked). */
 static uint32_t g_tv_value;
 static uint64_t g_tv_from;
 static void value_trace(uint32_t addr, uint32_t width, uint32_t value) {
     static uint32_t last_at;
-    if (width != 4 && last_at && addr >= last_at && addr < last_at + 4) {   /* a part of that word written next (an alpha byte) */
+    if (width != 4 && last_at && addr >= last_at && addr < last_at + 4) {
         static int n;
         if (n++ < 40) {
             void *frames[62];
@@ -2983,26 +2634,18 @@ static void watch_backtrace(uint32_t addr, uint32_t value) {
     char line[900];
     stack_names(frames, n, line, sizeof line);
     fprintf(stderr, "    stack:%s\n", line);
-    /* also in the logs the user sends back */
     gamelog_note("[watch] write 0x%08X to 0x%08X at vblank %llu; stack:%s", value, addr,
                  (unsigned long long)psp_sched_vblank_count(), line);
 }
 
 #endif
 
-/* ---- crash reporting ---------------------------------------------------------- */
-
 #ifdef _WIN32
 #include <dbghelp.h>
 
-/* A host-side fault (access violation, stack overflow) is a bug in the
- * runtime or the generated code. Report where -- host function, PSP state,
- * thread table -- before the process dies, so it can be found. */
-static char g_crash_path[700];          /* logs/crash_log.txt next to the exe */
-static DWORD g_crash_tid;               /* the faulting thread */
+static char g_crash_path[700];
+static DWORD g_crash_tid;
 
-/* The faulting thread's own call stack, innermost first: for a stack overflow
- * (endless recursion) the first few dozen frames show the cycle. */
 static void crash_walk_stack(HANDLE proc, CONTEXT ctx) {
     HANDLE th = OpenThread(THREAD_ALL_ACCESS, FALSE, g_crash_tid);
     STACKFRAME64 sf;
@@ -3030,8 +2673,7 @@ static void crash_walk_stack(HANDLE proc, CONTEXT ctx) {
 }
 
 static void crash_report(EXCEPTION_POINTERS *ep) {
-    /* The report also goes to crash_log.txt: run.bat shows stderr only in the
-     * console, which closes with the game. */
+
     if (g_crash_path[0]) {
         fprintf(stderr, "\n==== host exception: report written to %s ====\n", g_crash_path);
         if (freopen(g_crash_path, "a", stderr)) {
@@ -3049,8 +2691,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
     fprintf(stderr, "  exe base %p, fault at exe+0x%llx\n", (void *)base,
             (unsigned long long)((uintptr_t)er->ExceptionAddress - base));
-    /* The game-stack logger may already have initialised the symbol handler
-     * (a second SymInitialize fails): use it either way. */
+
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
     SymInitialize(proc, NULL, TRUE);
     {
@@ -3072,9 +2713,6 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     fflush(stderr);
 }
 
-/* crash_dump.dmp next to crash_log.txt: the faulting thread's stack and the
- * memory it points at, for a debugger. Written first -- heap corruption may
- * leave too little working to finish the text report. */
 static void crash_minidump(EXCEPTION_POINTERS *ep) {
     if (!g_crash_path[0]) return;
     char path[720];
@@ -3101,8 +2739,7 @@ static LONG WINAPI on_crash(EXCEPTION_POINTERS *ep) {
     g_crash_tid = GetCurrentThreadId();
     crash_minidump(ep);
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
-        /* No stack is left to report on (the handler itself used to die silently):
-         * do it on a fresh thread while this one waits. */
+
         HANDLE t = CreateThread(NULL, 1u << 20, crash_report_thread, ep, 0, NULL);
         if (t) { WaitForSingleObject(t, 60000); CloseHandle(t); }
     } else {
@@ -3111,11 +2748,6 @@ static LONG WINAPI on_crash(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-/* Failures the unhandled-exception filter never sees, seen in multiplayer
- * (2026-10-10, Windows event log, no crash_log.txt): heap corruption
- * (0xC0000374, raised from ntdll and then fatal) and the C runtime's fast
- * fail (0xC0000409 in ucrtbase: an invalid parameter, or abort). The first
- * reaches a vectored handler; the others call ours before failing. */
 static LONG WINAPI on_vectored(EXCEPTION_POINTERS *ep) {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code == 0xC0000374u || code == 0xC0000409u) on_crash(ep);
@@ -3152,52 +2784,33 @@ static void crash_handlers_install(void) {
 }
 #endif
 
-/* ---- sceKernelLoadExec: "open website" ------------------------------------------
- * The game replaces itself with another program. PSP2i does it for one thing:
- * disc0:/PSP_GAME/USRDIR/module/browser.prx, which opened its website in the
- * PSP browser and then loaded the game again. Here the one window shows
- * whatever runs: the page (web_overlay.cpp; website_url= in
- * psp2i_display.ini) while it is open, then the game booting again in place
- * (main's reboot loop) -- as the PSP did. No PSN or ad hoc is involved. The
- * game has already torn itself down when it calls this, so there is nothing
- * to return to. */
-static int g_reboot;                  /* the run ended in LoadExec: boot the game again */
+static int g_reboot;
 
 static void loadexec_host(const char *path, uint32_t argsize, uint32_t argp) {
     (void)argp;
     gamelog_note("game: sceKernelLoadExec(%s, %u argument bytes)", path, argsize);
 #ifdef _WIN32
-    if (g_headless || !g_wnd) return;                   /* nothing to show; the game ends */
+    if (g_headless || !g_wnd) return;
     const size_t n = strlen(path);
     if (n >= 11 && !_stricmp(path + n - 11, "browser.prx")) {
-        audio_set_master(0.0f);                         /* the game is gone; no stuck sound under the page */
-        PostMessageA(g_wnd, WM_APP_MOUSECAP, 0, 0);     /* the cursor free for the page */
+        audio_set_master(0.0f);
+        PostMessageA(g_wnd, WM_APP_MOUSECAP, 0, 0);
         g_mousecap_asked = 0;
         web_overlay_show(g_wnd, g_website_url);
-        if (psp_exit_requested()) return;               /* the window was closed while the page was up */
+        if (psp_exit_requested()) return;
     }
-    /* browser.prx's own last step (and any other program): the game again */
     g_reboot = 1;
 #endif
 }
 
-
-/* ---- main ------------------------------------------------------------------ */
-
 #ifdef _WIN32
 #include <io.h>
-/* logs/console_log.txt: stderr, as the console shows it (when there is one),
- * also written to a file. stderr becomes a pipe; a thread copies what comes
- * out of it to the file, and hands it to a second thread for the console.
- * A console window is slow to write; written in line it held the pipe up and
- * every log line the game printed waited (the trace build lost 120 fps). The
- * console thread works from a 1 MB ring and, when that is full, skips text
- * and says so; the file gets everything. */
+
 #define TEE_RING (1u << 20)
 static HANDLE g_tee_console, g_tee_wake;
 static FILE  *g_tee_file;
 static char   g_tee_ring[TEE_RING];
-static size_t g_tee_head, g_tee_tail, g_tee_lost;   /* g_tee_cs */
+static size_t g_tee_head, g_tee_tail, g_tee_lost;
 static CRITICAL_SECTION g_tee_cs;
 static DWORD WINAPI tee_console_thread(LPVOID arg) {
     (void)arg;
@@ -3245,22 +2858,17 @@ static void stderr_to_log(const char *dir, const char *name) {
     if (!g_tee_file) return;
     HANDLE rd, wr;
     if (!CreatePipe(&rd, &wr, NULL, 1u << 20)) return;
-    /* A window-only program has no console of its own: from Explorer no
-     * stderr at all, from a batch file the cmd window's, which closes when
-     * the batch ends (FinalBuild's run.bat: nothing reached the log). Start
-     * from a fresh one either way, so the pipe below has a descriptor to
-     * replace; --console (a console of its own) keeps its window. */
+
     if (_fileno(stderr) < 0 || !GetConsoleWindow()) freopen("NUL", "w", stderr);
     if (_fileno(stdout) < 0 || !GetConsoleWindow()) freopen("NUL", "w", stdout);
     fflush(stderr);
-    const int old = _dup(_fileno(stderr));              /* the console, if stderr had one */
+    const int old = _dup(_fileno(stderr));
     g_tee_console = old >= 0 && GetConsoleWindow() ? (HANDLE)_get_osfhandle(old) : NULL;
     if (g_tee_console == INVALID_HANDLE_VALUE) g_tee_console = NULL;
     const int fd = _open_osfhandle((intptr_t)wr, 0);
     if (fd < 0 || _dup2(fd, _fileno(stderr)) != 0) return;
     setvbuf(stderr, NULL, _IONBF, 0);
     if (g_tee_console) {
-        /* stdout too, so nothing writes the console in line */
         fflush(stdout);
         if (_dup2(fd, _fileno(stdout)) == 0) setvbuf(stdout, NULL, _IONBF, 0);
         InitializeCriticalSection(&g_tee_cs);
@@ -3289,18 +2897,13 @@ static int exists(const char *p) {
     return f != NULL;
 }
 
-/* The guest side of a boot: fresh memory and CPU, the EBOOT (eboot, else the
- * opened disc image's), the firmware state, the recompiled functions, and the
- * boot path module_start receives (*argp, its length *arglen). Run at start
- * and again when the game reboots in place (g_reboot); the window, renderer,
- * sound and menu state are the host's and stay. 0 on success. */
 static const char BOOT_PATH[] = "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN";
 
 static int boot_guest(const char *eboot, const char *iso, const char *root, const char *ms_dir,
                       module_info *mi, uint32_t *argp) {
     if (!psp_mem.ram) {
         if (psp_mem_init() != 0) { fprintf(stderr, "psp2i: psp_mem_init failed\n"); return 1; }
-    } else {                                  /* a reboot: the same buffers (the host may hold pointers), cleared */
+    } else {
         memset(psp_mem.ram, 0, PSP_RAM_SIZE);
         memset(psp_mem.vram, 0, PSP_VRAM_SIZE);
         memset(psp_mem.scratch, 0, PSP_SCRATCH_SIZE);
@@ -3320,50 +2923,44 @@ static int boot_guest(const char *eboot, const char *iso, const char *root, cons
     psp_hle_init();
     psp_io_set_root(root);
     {
-        const char *e = getenv("PSP2I_VFPU_NOINLINE");     /* A/B: runtime VFPU calls only */
+        const char *e = getenv("PSP2I_VFPU_NOINLINE");
         if (e && *e == '1') { psp_vfpu_force_runtime(1); printf("vfpu: inline operations disabled (PSP2I_VFPU_NOINLINE=1)\n"); }
     }
     if (ms_dir[0]) { psp_io_set_ms_root(ms_dir); printf("ms:    %s\n", ms_dir); }
     psp_sysmem_set_heap(mi->load_hi, USER_PARTITION_TOP);
     psp_recomp_register();
 
-    /* argv[0]: the path the kernel booted the module from, copied into guest
-     * memory; module_start receives (length including NUL, pointer). */
     *argp = psp_sysmem_alloc(0x100, 1);
     psp_mem_write_block(*argp, BOOT_PATH, (uint32_t)sizeof BOOT_PATH);
     return 0;
 }
 
 int main(int argc, char **argv) {
-    char dir[512], root[600] = "", eboot[700] = "", ms_dir[600] = "";   /* --ms: memory stick elsewhere (tests) */
-    char iso[700] = "";                    /* --iso, or found: the disc image */
-    int extracted = 0;                     /* --extracted: the disc folder even with an ISO about */
+    char dir[512], root[600] = "", eboot[700] = "", ms_dir[600] = "";
+    char iso[700] = "";
+    int extracted = 0;
     uint32_t oracle_addr = 0;
-    const char *renderer = NULL;            /* --renderer; else psp2i_display.ini */
-    int res_arg = -1;                       /* --resolution; else psp2i_display.ini */
+    const char *renderer = NULL;
+    int res_arg = -1;
     int oracle_all = 0;
-    int want_sdl = -1;                     /* -1: default (with a window) */
+    int want_sdl = -1;
     int want_audio = -1;
     int fps = 30, fps_arg = 0;
     const char *replay_path = NULL;
-    int show_fps = 1;                      /* the FPS counter: shown unless --hide-fps */
-    float rs_speed = 1.0f;                 /* right-stick camera sensitivity */
-    int rs_arg = 0;                        /* --rs-speed given: it wins over the saved one */
+    int show_fps = 1;
+    float rs_speed = 1.0f;
+    int rs_arg = 0;
     uint32_t dump_addr = 0, args_addr = 0;
     uint64_t args_flip = 0;
     const char *dump_path = NULL;
     exe_dir(dir, sizeof dir);
 #ifdef _WIN32
-    log_path(g_crash_path, sizeof g_crash_path, dir, "crash_log.txt");   /* logs/crash_log.txt; the dump goes beside it */
+    log_path(g_crash_path, sizeof g_crash_path, dir, "crash_log.txt");
 #endif
 #ifdef _WIN32
-    /* --console shows a console window with the engine's messages. The exe
-     * is a window-only program, so without it no console appears. --log NAME
-     * names the copy in logs\ (default console_log.txt; debug_run.bat gives
-     * each mode its own). */
+
     const char *log_name = "console_log.txt";
-    /* Test builds (not prod) open the console unless --no-console, so a
-     * double-clicked exe shows its log too (remote testing). */
+
 #ifdef PSP2I_PROD
     int want_console = 0;
 #else
@@ -3375,8 +2972,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--log") && i + 1 < argc && argv[i + 1][0] && !strpbrk(argv[i + 1], "\\/:"))
             log_name = argv[i + 1];
     }
-    /* The console of whatever started the game (run.bat's window) when it has
-     * one, else a new one: run.bat used to show two. */
+
     if (want_console && (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole())) {
         freopen("CONOUT$", "w", stdout);
         freopen("CONOUT$", "w", stderr);
@@ -3384,10 +2980,10 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifndef PSP2I_PROD
-    const int no_args = argc == 1;     /* started like the community build: find the data the same way */
+    const int no_args = argc == 1;
 #endif
 #ifdef PSP2I_PROD
-    argc = 1;                          /* community build: no command line (see prod.c) */
+    argc = 1;
 #endif
 #ifdef _WIN32
     stderr_to_log(dir, log_name);
@@ -3400,8 +2996,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--extracted"))                     extracted = 1;
         else if (!strcmp(argv[i], "--ms") && i + 1 < argc)            snprintf(ms_dir, sizeof ms_dir, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--headless"))                      g_headless = 1;
-        else if (!strcmp(argv[i], "--console") || !strcmp(argv[i], "--no-console")) ;   /* handled above */
-        else if (!strcmp(argv[i], "--log") && i + 1 < argc)           i++;   /* handled above */
+        else if (!strcmp(argv[i], "--console") || !strcmp(argv[i], "--no-console")) ;
+        else if (!strcmp(argv[i], "--log") && i + 1 < argc)           i++;
         else if (!strcmp(argv[i], "--sdl"))                           want_sdl = 1;
         else if (!strcmp(argv[i], "--no-sdl"))                        want_sdl = 0;
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc)           { fps = atoi(argv[++i]); fps_arg = 1; }
@@ -3426,7 +3022,6 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--menu-key") && i + 1 < argc) {
             const char *k = argv[++i];
             const int n = (k[0] == 'F' || k[0] == 'f') ? atoi(k + 1) : 0;
-            /* F10 is a system key (menu bar) and F12 takes dumps. */
             if (n < 1 || n > 11 || n == 10) { fprintf(stderr, "bad --menu-key %s (want F1..F9 or F11)\n", k); return 1; }
             snprintf(g_menu_key_name, sizeof g_menu_key_name, "F%d", n);
 #ifdef _WIN32
@@ -3495,9 +3090,7 @@ int main(int argc, char **argv) {
     if (prod_check(dir, root, sizeof root, eboot, sizeof eboot, iso, sizeof iso) != 0) return 1;
 #else
     if (no_args) {
-        /* GameData beside the exe (a tester's copy): the community build's
-         * check, with its list of anything missing. Else this tree's layout,
-         * FinalBuild\..\GameData, with the EBOOT beside the exe. */
+
         char parent[1100];
         snprintf(parent, sizeof parent, "%s/../GameData", dir);
         snprintf(root, sizeof root, "%s/GameData", dir);
@@ -3517,7 +3110,7 @@ int main(int argc, char **argv) {
     if (!eboot[0]) {
         snprintf(eboot, sizeof eboot, "%s/EBOOT.BIN", dir);
         if (!exists(eboot)) {
-            if (iso[0]) eboot[0] = '\0';                     /* the image's own */
+            if (iso[0]) eboot[0] = '\0';
             else snprintf(eboot, sizeof eboot, "%s/disc/PSP_GAME/SYSDIR/EBOOT.BIN", root);
         }
     }
@@ -3537,22 +3130,15 @@ int main(int argc, char **argv) {
 
 #ifdef _WIN32
     crash_handlers_install();
-    /* The scheduler sleeps until the next vblank or timeout with Sleep(ms - 1)
-     * and spins the rest (threadman.c host_sleep_us), which assumes the 1 ms
-     * timer resolution. At Windows' default (15.6 ms) one Sleep(1) can take a
-     * whole vblank: frames that finished in time were shown a vblank late,
-     * costing about 20 fps in the lobby at 60 fps. Only --profile set this
-     * before, which is why profiled runs looked faster. */
+
     timeBeginPeriod(1);
-    /* No screensaver, display off or sleep while the game runs: a gamepad
-     * doesn't count as activity to Windows, and a replay has no input at all
-     * (the screensaver broke replays). */
+
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-    sym_start();                          /* symbols for the logs' game stacks, loaded in the background */
-#ifndef PSP2I_PROD                        /* test hooks (--watch, the HP probe's read watch, bad accesses) */
+    sym_start();
+#ifndef PSP2I_PROD
     psp_mem_set_watch_hook(watch_backtrace);
     value_trace_init();
-    { const char *rw = getenv("PSP2I_READ_WATCH"); if (rw) psp_mem_watch_read((uint32_t)strtoul(rw, NULL, 0)); }   /* dev: who reads this word */
+    { const char *rw = getenv("PSP2I_READ_WATCH"); if (rw) psp_mem_watch_read((uint32_t)strtoul(rw, NULL, 0)); }
     psp_mem_set_read_watch_hook(read_watch_hit);
     psp_mem_set_bad_hook(bad_access_hit);
 #endif
@@ -3570,7 +3156,7 @@ int main(int argc, char **argv) {
     uint32_t argp = 0;
     if (boot_guest(eboot, iso, root, ms_dir, &mi, &argp) != 0) return 1;
     if (dump_addr) dump_arm(dump_addr, dump_path);
-    if (args_addr) args_arm(args_addr, args_flip);   /* entry hooks fire in trace builds only */
+    if (args_addr) args_arm(args_addr, args_flip);
     if (oracle_addr || oracle_all) {
 #ifndef PSPRECOMP_TRACE
         fprintf(stderr, "psp2i: --oracle needs a trace build (-DPSP2I_TRACE=ON); ignored\n");
@@ -3585,9 +3171,7 @@ int main(int argc, char **argv) {
     if (res_arg >= 0) res = res_arg;
     if (res < 0) res = RES_DEFAULT;
     if (res != RES_FULLSCREEN) g_last_windowed = res;
-    /* The renderer: --renderer for this run, else the saved choice. GPU
-     * rendering by default; the software rasterizer is the fallback and the
-     * reference (--renderer software). */
+
     g_renderer = renderer ? menu_ren_parse(renderer) : g_ren_saved;
     if (renderer && !strcmp(renderer, "software")) g_renderer = REN_SOFTWARE;
     if (g_renderer < 0) { fprintf(stderr, "psp2i: unknown renderer '%s'; using d3d11\n", renderer); g_renderer = REN_D3D11; }
@@ -3607,7 +3191,7 @@ int main(int argc, char **argv) {
         g_gl_window = gl_platform_attach(g_wnd) == 0;
         if (!g_gl_window) present_init(g_wnd);
     }
-    if (g_renderer == REN_GL && g_ge_thread) {          /* the context goes with the lists */
+    if (g_renderer == REN_GL && g_ge_thread) {
         gl_platform_release();
         if (psp_ge_thread_start(ge_thread_gl_init) != 0) { gl_platform_bind(); fprintf(stderr, "gl: no GE thread\n"); }
     }
@@ -3619,8 +3203,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "renderer: %s\n", g_renderer == REN_GL ? "OpenGL" : g_renderer == REN_D3D11 ? "Direct3D 11" : "software");
     if (want_sdl == 1 || (want_sdl < 0 && !g_headless)) g_sdl_on = input_sdl_init() == 0;
     audio_init(want_audio == 1 || (want_audio < 0 && !g_headless));
-    atrac_at3_init(dir);           /* ATRAC music (psp2i_atrac.dll); silent without it */
-    {                              /* encrypted saves with the user's keys; plain without them */
+    atrac_at3_init(dir);
+    {
         char kpath[1100], err[256];
         snprintf(kpath, sizeof kpath, "%s\\keys\\psp_keys.txt", dir);
         if (!exists(kpath)) {
@@ -3632,9 +3216,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "savedata: keys loaded; saves are read and written encrypted\n");
         }
     }
-    h264_openh264_init(dir, g_openh264);   /* movies; black (with sound) until it is ready */
-    if (!fps_arg && g_fps_saved) fps = g_fps_saved;   /* the menu's last FRAME RATE (frame_rate=) */
-    if (replay_path) {                         /* a recorded route: its fps unless --fps */
+    h264_openh264_init(dir, g_openh264);
+    if (!fps_arg && g_fps_saved) fps = g_fps_saved;
+    if (replay_path) {
         const int rf = replay_load(replay_path);
         if (rf < 0) return 1;
         if (rf > 0 && !fps_arg) fps = rf;
@@ -3650,18 +3234,18 @@ int main(int argc, char **argv) {
     if (g_renderer != REN_GL) g_rscale = RS_NATIVE;
     g_menu.render_scale = g_rscale_saved;
     g_menu.render_scale_now = g_rscale;
-    if (g_renderer != REN_GL) menu_hide(&g_menu, MENU_RENDER_SCALE);   /* OpenGL only for now */
+    if (g_renderer != REN_GL) menu_hide(&g_menu, MENU_RENDER_SCALE);
     for (int k = 0; k < VOL_N; k++) g_menu.vol[k] = g_vol_saved[k];
     g_menu.att = g_att_saved;
     g_menu.swap_oc = g_swap_oc;
     input_sdl_set_swap_circle_cross(g_swap_oc);
     audio_apply();
-    {   /* the game's text font: the saved choice, else Windows' own */
+    {
         char fonts_dir[700], pgf_dir[700];
         snprintf(fonts_dir, sizeof fonts_dir, "%s/fonts", dir);
         snprintf(pgf_dir, sizeof pgf_dir, "%s/flash/font", root);
 #ifdef _WIN32
-        CreateDirectoryA(fonts_dir, NULL);     /* where extra fonts go */
+        CreateDirectoryA(fonts_dir, NULL);
 #endif
         g_menu.font_n = font_win_init(fonts_dir, pgf_dir);
         int fi = font_win_find(g_font_key);
@@ -3694,39 +3278,38 @@ int main(int argc, char **argv) {
     psp_gpu_set_gpu_transform(g_gpu_vertex);
     g_menu.test_logic = g_test_logic;
 #ifdef PSP2I_PROD
-    menu_hide(&g_menu, MENU_TESTS);                     /* the frame-rate tests are for development builds */
+    menu_hide(&g_menu, MENU_TESTS);
     g_test_ticks = g_test_logic = 0;
 #endif
     framerate_set_tests(g_test_ticks, g_test_logic);
     camera_init(menu_rs_speed(&g_menu));
-    /* Saves are written plain: no savedata encryption here (an encrypted save is
-     * backed up before the game writes over it; see psprecomp utility.c). */
+
     gamelog_init(dir);
     psp_adhoc_set_link(adhoc_link_init(g_wnd, g_adhoc_addr, g_adhoc_port, g_adhoc_name, adhoc_chosen, gamelog_note));
     psp_adhoc_set_late_member(adhoc_late_member);
-    psp_adhoc_set_join_gate(adhoc_link_join_gate);   /* a room password is asked when the joiner picks the room */
-    adhoc_link_use_prompt(1);                  /* a join asks in the game window (join_prompt.c) */
-    psp_hook_set(FN_IS_INFRA_MODE, hook_is_infra_mode);   /* PSN-only missions in ad hoc */
-    modelx_init();                        /* model names as packages load (EXTRACT MODELS) */
+    psp_adhoc_set_join_gate(adhoc_link_join_gate);
+    adhoc_link_use_prompt(1);
+    psp_hook_set(FN_IS_INFRA_MODE, hook_is_infra_mode);
+    modelx_init();
     {
         char xd[600];
         exe_dir(xd, sizeof xd);
-        modelx_start(xd, g_load_models);  /* LOAD MODELS: Data/ models in place of the game's */
-        modelx_set_gpu_clips(g_renderer != REN_SOFTWARE);   /* GL and D3D11 clip: the game's CPU clip is skipped */
+        modelx_start(xd, g_load_models);
+        modelx_set_gpu_clips(g_renderer != REN_SOFTWARE);
         g_menu.load_models = g_load_models;
         if (g_renderer == REN_GL) gl_ge_set_texture_source(modelx_texture, modelx_texture_gen);
     }
     functrace_init(dir);
 #ifndef PSP2I_PROD
-    rateaudit_init(dir);                  /* the vblank-use census, and F7's frame-rate audit */
-    lifetime_init(dir);                   /* object lifetimes per frame rate: logs/lifetimes.txt */
+    rateaudit_init(dir);
+    lifetime_init(dir);
 #endif
-    {   /* plugins/: after the port's own hooks, so theirs chain in front of them */
+    {
         char xd[600];
         exe_dir(xd, sizeof xd);
         plugins_set_off(g_plugins_off);
         plugins_load(xd, PSP2I_BUILD_NAME);
-        g_menu.plugin_n = plugins_count();              /* the menu's PLUGINS page (it scrolls) */
+        g_menu.plugin_n = plugins_count();
         g_menu.plugin_label = plugins_label;
         g_menu.plugin_enabled = plugins_enabled;
     }
@@ -3741,16 +3324,14 @@ int main(int argc, char **argv) {
         if (g_close_at) g_game_stopped = 1;
 #endif
         if (!g_reboot || g_close_at || g_quit_at) break;
-        /* LoadExec (the website): the game again, in the same window */
         g_reboot = 0;
         gamelog_note("game: booting the game again (after the website)");
         if (boot_guest(eboot, iso, root, ms_dir, &mi, &argp) != 0) { rc = 1; break; }
-        plugins_after_boot();                   /* the firmware table was set up again */
-        audio_apply();                          /* the volume muted while the page was up */
+        plugins_after_boot();
+        audio_apply();
     }
 
 #ifdef _WIN32
-    /* Closing: how long each step took (a slow one shows in game_log.txt). */
     const ULONGLONG t_stop = GetTickCount64();
     if (g_close_at) gamelog_note("exit: window closed; the game stopped after %llu ms", t_stop - g_close_at);
     else if (g_quit_at) gamelog_note("exit: QUIT GAME; the game stopped after %llu ms",
@@ -3762,10 +3343,7 @@ int main(int argc, char **argv) {
     timeEndPeriod(1);
     const ULONGLONG t_report = GetTickCount64();
 #endif
-    /* Sound first: input_sdl_shutdown ends with SDL_Quit, which frees the
-     * audio streams too; destroying them after that freed them twice
-     * (heap corruption 0xC0000374 on nearly every exit, and the crash
-     * dump it wrote was the pause after closing the window). */
+
     audio_shutdown();
     if (g_sdl_on) input_sdl_shutdown();
 #ifdef _WIN32
@@ -3776,8 +3354,7 @@ int main(int argc, char **argv) {
     if (g_close_at || g_quit_at)
         gamelog_note("exit: report %llu ms, controllers and sound %llu ms, memory %llu ms",
                    t_report - t_stop, t_devices - t_report, GetTickCount64() - t_devices);
-    /* What is left (Windows unloading the libraries, their threads) only
-     * delays the process ending; the logs are written, so end it here. */
+
     fflush(NULL);
     if (g_close_at || g_quit_at) TerminateProcess(GetCurrentProcess(), (UINT)rc);
 #endif

@@ -1,14 +1,3 @@
-# PSP2i for Android, native part (built by app/build.gradle).
-#
-#   libmain.so         the psprecomp runtime, the SDL3 host (host/sdl_main.c),
-#                      the GE on OpenGL ES 3.0 (host/gl_ge.c) and the game's
-#                      generated code (port/gen) when it is there
-#   libSDL3.so         SDL3, from SDL_DIR (the source app/build.gradle fetches)
-#   libpsp2i_atrac.so  the LGPL ATRAC decoder (atrac_dll/), loaded at run time
-#
-# port/gen is the C that allegrexrecomp generates from your own decrypted
-# EBOOT.BIN; it is derived from the game, so the repository does not carry it.
-# Without it the app builds (src/gen_stub.c) and says so when started.
 
 cmake_minimum_required(VERSION 3.22)
 project(psp2i_android C CXX)
@@ -24,13 +13,9 @@ endif()
 
 add_subdirectory(${SDL_DIR} SDL EXCLUDE_FROM_ALL)
 add_subdirectory(${PSPRECOMP_DIR} psprecomp EXCLUDE_FROM_ALL)
-add_subdirectory(${PORT}/../psp2i_atrac atrac_dll)   # the ATRAC decoder: its own repository (LGPL-2.1+)
+add_subdirectory(${PORT}/../psp2i_atrac atrac_dll)
 
 if(EXISTS ${PORT}/gen/recomp_funcs.c)
-    # ~200 MB of C in one file is more than clang can hold while optimising
-    # (it ran out of memory with 32 GB): split_gen.py cuts it into parts that
-    # compile alone, without debug information (-g0). -O2: the parts are small
-    # enough for it, and the game's CPU work is most of a frame on a phone.
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     set(SPLIT_DIR ${CMAKE_BINARY_DIR}/gen_split)
     execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/split_gen.py

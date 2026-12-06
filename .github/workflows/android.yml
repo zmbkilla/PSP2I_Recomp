@@ -1,11 +1,3 @@
-# Builds the Android APK (port/android): the psprecomp runtime, the SDL3 host,
-# SDL3 and the ATRAC decoder, for arm64-v8a.
-#
-# The game's generated C (port/gen) is derived from the EBOOT and is not in
-# the repository, so this APK cannot start the game by itself: it checks that
-# the Android build works and that everything except the game code compiles
-# and links. A playable APK is built locally with port/gen present (see
-# port/android/README.md).
 
 name: Android
 
@@ -42,7 +34,6 @@ jobs:
           set -o pipefail
           ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
 
-      # The errors as an annotation on the run, readable without the full log.
       - name: Report build errors
         if: failure()
         working-directory: port/android
@@ -57,9 +48,6 @@ jobs:
           path: port/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
-      # Artifacts need a GitHub login to download; a release does not. Each
-      # build of master replaces the APK on the "android-latest" pre-release,
-      # and the tag moves to the commit it was built from.
       - name: Publish to the android-latest release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
         env:

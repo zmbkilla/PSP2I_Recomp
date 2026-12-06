@@ -1,21 +1,3 @@
-"""Split port/gen/recomp_funcs.c into several translation units for clang.
-
-allegrexrecomp writes the game's code as one ~200 MB C file. MSVC compiles it
-function by function; clang keeps a whole translation unit in memory while it
-optimises and runs out of memory on it (seen with 32 GB). Here the file is cut
-at the banners that start each function, into N parts that compile alone:
-
-  - the file-static items (psp_body_*, psp_step_*, psp_orig_*, psp_scc_step and
-    the variable psp_scc_next) become external, declared in recomp_split.h;
-  - psp_scc_drain, a two-line helper, becomes a static inline in that header;
-  - part 0 defines psp_scc_next.
-
-Nothing else changes, so the parts behave exactly as the single file does.
-
-  python split_gen.py <recomp_funcs.c> <out dir> [parts]
-
-The output is rewritten only when the input is newer than it.
-"""
 
 import os
 import re
@@ -23,10 +5,8 @@ import sys
 
 BANNER = '/* ---------------------------------------------------------------'
 STATIC_DEF = re.compile(r'^static (void psp_(?:body|step|orig)_[0-9A-F]{8}\([^)]*\))')
-# external functions defined in the file but declared only there (psp_at_*, the
-# label entry points), which other parts may name
+HOOK_SLOT = re.compile(r'^static psp_hook_fn psp_hk_[0-9A-F]{8};\s*$')
 EXTERN_DEF = re.compile(r'^(void psp_[a-z]+_[0-9A-F]{8}\([^)]*\))\s*\{')
-
 
 def main():
     src, out = sys.argv[1], sys.argv[2]
@@ -41,7 +21,7 @@ def main():
 
     first = next(i for i, l in enumerate(lines) if l.startswith(BANNER))
     preamble, body = lines[:first], lines[first:]
-    for l in preamble:                      # what this script knows how to move into the header
+    for l in preamble:
         if l.startswith('static ') and not (l.startswith('static uint32_t psp_scc_next;') or
                                             l.startswith('static void psp_scc_step(') or
                                             l.startswith('static void psp_scc_drain(')):
@@ -50,7 +30,7 @@ def main():
     protos = []
     for i, l in enumerate(body):
         if l.startswith('static void psp_scc_step(uint32_t t);'):
-            body[i] = ''                    # the forward declaration: in the header now
+            body[i] = ''
             continue
         m = STATIC_DEF.match(l)
         if m:
@@ -58,6 +38,9 @@ def main():
             body[i] = l[len('static '):]
         elif EXTERN_DEF.match(l):
             protos.append(EXTERN_DEF.match(l).group(1) + ';')
+        elif HOOK_SLOT.match(l):
+            protos.append('extern ' + l[len('static '):].rstrip())
+            body[i] = l[len('static '):]
         elif l.startswith('static void psp_scc_step('):
             body[i] = l[len('static '):]
         elif l.startswith('static ') :
@@ -85,13 +68,12 @@ def main():
                 f.write('uint32_t psp_scc_next;\n\n')
             f.write('\n'.join(body[cuts[p]:cuts[p + 1]]))
             f.write('\n')
-    for stale in os.listdir(out):           # parts left over from a run with more parts
+    for stale in os.listdir(out):
         m = re.match(r'recomp_part_(\d+)\.c$', stale)
         if m and int(m.group(1)) >= len(cuts) - 1:
             os.remove(os.path.join(out, stale))
     os.replace(stamp + '.tmp', stamp)
     print('split_gen: %d functions, %d prototypes, %d parts' % (len(starts), len(protos), len(cuts) - 1))
-
 
 if __name__ == '__main__':
     main()

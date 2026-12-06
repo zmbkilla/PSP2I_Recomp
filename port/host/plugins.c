@@ -1,19 +1,4 @@
-/* plugins.c -- loads the plugins in <game_dir>/plugins and runs what they
- * register (the interface: psp2i_plugin.h). A plugin is a WebAssembly module
- * (.wasm, every platform; run by plugins_wasm.c) or a native library (.dll on
- * Windows, .so elsewhere).
- *
- * Firmware overrides and function hooks are chained: each overridden NID or
- * hooked address gets one slot, a fixed C function that the toolkit calls in
- * place of what was there. The slot runs the plugins' handlers newest first;
- * a handler's call->original(call) steps to the next one, and after the last
- * to what the slot replaced (the port's hook or the toolkit's handler), then
- * the game's own code. The position in the chain travels in the psp2i_call
- * itself, so a handler that waits (the game switches threads) or recurses
- * keeps its place.
- *
- * Registrations made during a plugin's init are held until init returns 0,
- * so a plugin that refuses to load leaves nothing behind. */
+
 
 #include "plugins.h"
 #include "modelx.h"
@@ -41,13 +26,8 @@
 #  include <dlfcn.h>
 #endif
 
-/* Any number of plugins, each with any number of registrations. Game
- * function hooks have no limit (one handler, hk_any, finds its chain by the
- * hooked address); firmware overrides have fixed slots, one C function each
- * (below): 64 overridden NIDs in all, however many plugins share them. */
-#define MAX_SLOTS     64              /* overridden NIDs */
+#define MAX_SLOTS     64
 
-/* A growing array: *p with *cap entries of `size`, room for one more. */
 static int grow(void **p, int *cap, int n, size_t size) {
     if (n < *cap) return 1;
     const int c = *cap ? *cap * 2 : 8;
@@ -60,20 +40,20 @@ static int grow(void **p, int *cap, int n, size_t size) {
 typedef struct { psp2i_hook_fn fn; void *user; int plugin; } link_t;
 typedef struct {
     uint32_t    target;
-    psp_hle_fn  prev_fw;              /* firmware slot: the handler it replaced */
-    psp_hook_fn prev_hook;            /* hook slot: the port's hook it replaced */
+    psp_hle_fn  prev_fw;
+    psp_hook_fn prev_hook;
     link_t     *link;
     int         nlink, clink;
 } slot_t;
 typedef struct { psp2i_event_fn fn; void *user; int plugin; } event_t;
 
-#define PLUGIN_LINES   4              /* overlay_text lines per plugin */
-#define PLUGIN_PACKS   8              /* content packs per plugin */
-#define PLUGIN_OPTIONS 8              /* host_option values per plugin */
+#define PLUGIN_LINES   4
+#define PLUGIN_PACKS   8
+#define PLUGIN_OPTIONS 8
 typedef struct { char text[96]; uint32_t rgb; } line_t;
 typedef struct { char name[32]; int value; } option_t;
 typedef struct {
-    int   state;                      /* 0 none, 1 waiting to be shown, 2 shown, 3 answered */
+    int   state;
     char  title[64], opt[2][32], desc[2][64];
     psp2i_int_fn fn;
     void *user;
@@ -85,21 +65,21 @@ typedef struct {
     char  name[64];
     char  version[32];
     void *lib;
-    void *wasm;                         /* a .wasm plugin (plugins_wasm.c) */
-    uint8_t sha256[32];                 /* of the file: who it is, for other players */
-    int   user_on;                      /* switched on in the menu (PLUGINS) */
-    int   host_ok;                      /* allowed in the ad hoc session (plugins_restrict) */
-    volatile int on;                    /* runs: user_on && host_ok */
-    int   was_on;                       /* `on` as on_enable last heard it */
-    char *ini;                          /* plugins/<stem>.ini, "key=value" lines (NULL: none) */
+    void *wasm;
+    uint8_t sha256[32];
+    int   user_on;
+    int   host_ok;
+    volatile int on;
+    int   was_on;
+    char *ini;
     ask_t ask;
     line_t line[PLUGIN_LINES];
     char  pack[PLUGIN_PACKS][256];
     int   npack;
-    uint32_t switches;                  /* psp_switch ids this plugin turned on */
+    uint32_t switches;
     option_t opt[PLUGIN_OPTIONS];
     int   nopt;
-    uint32_t pressed;                   /* buttons pressed since its last buttons() */
+    uint32_t pressed;
     psp2i_int_fn enable_fn[4];
     void *enable_user[4];
     int   nenable;
@@ -112,19 +92,17 @@ static plugin_t *g_plug;
 static int       g_nplug, g_cplug;
 static slot_t    g_fw[MAX_SLOTS];
 static int       g_nfw;
-static slot_t  **g_hk;                /* hooked game functions, any number */
+static slot_t  **g_hk;
 static int       g_nhk, g_chk;
 static event_t  *g_frame, *g_exit;
 static int       g_nframe, g_cframe, g_nexit, g_cexit;
 static pending_t *g_pend;
 static int       g_npend, g_cpend;
-static int       g_in_init;           /* registrations allowed */
-static int       g_cur = -1;          /* the plugin being called (for log) */
+static int       g_in_init;
+static int       g_cur = -1;
 static char      g_game_dir[600], g_plugin_dir[640], g_build[96], g_save_dir[700];
-static char      g_off[1024];         /* files switched off in the menu, "a.dll|b.dll" */
+static char      g_off[1024];
 static psp2i_api g_api;
-
-/* ---- the API's functions ---- */
 
 static void api_log(const char *fmt, ...) {
     char line[1024];
@@ -162,8 +140,6 @@ static int api_write_bytes(uint32_t a, const void *src, uint32_t n) {
     return 0;
 }
 
-/* Every game function has a hook point (allegrexrecomp emit --hook-all)
- * but tail-call cycle members. */
 static int api_is_hookable(uint32_t addr) { return psp_hook_hookable(addr); }
 
 static int pend(int kind, uint32_t target, void *fn, void *user) {
@@ -182,8 +158,6 @@ static int api_hook_function(uint32_t addr, psp2i_hook_fn fn, void *user) {
     return pend(P_HOOK, addr, (void *)fn, user);
 }
 static int api_on_frame(psp2i_event_fn fn, void *user) { return pend(P_FRAME, 0, (void *)fn, user); }
-
-/* ---- general services (the later part of psp2i_api) ---- */
 
 static plugin_t *cur_plugin(void) { return g_cur >= 0 && g_cur < g_nplug + (g_in_init ? 1 : 0) ? &g_plug[g_cur] : NULL; }
 
@@ -266,7 +240,7 @@ static void ini_load(plugin_t *p) {
     if (n > 0 && n < (1 << 20) && (p->ini = (char *)malloc((size_t)n + 1)) != NULL) {
         const size_t got = fread(p->ini, 1, (size_t)n, f);
         p->ini[got] = 0;
-        for (char *c = p->ini; *c; c++) if (*c == '#' || *c == ';') {   /* comments: to the line's end */
+        for (char *c = p->ini; *c; c++) if (*c == '#' || *c == ';') {
             while (*c && *c != '\n') *c++ = ' ';
             if (!*c) break;
         }
@@ -338,8 +312,6 @@ static int api_trace_writes(psp2i_write_fn fn, void *user) {
     return 0;
 }
 
-/* A plugin went off: what it changed in the port is undone (its hooks and
- * frame callbacks already pass it by), then it is told; on again: told. */
 static void enable_changed(int i) {
     plugin_t *p = &g_plug[i];
     const int on = p->on != 0;
@@ -354,15 +326,13 @@ static void enable_changed(int i) {
         p->switches = 0;
         for (int k = 0; k < PLUGIN_LINES; k++) p->line[k].text[0] = 0;
         p->nopt = 0;
-        if (p->ask.state == 1) p->ask.state = 0;          /* not shown yet: dropped */
+        if (p->ask.state == 1) p->ask.state = 0;
         if (g_tw_plugin == i) { g_tw_fn = NULL; g_tw_plugin = -1; psp_mem_trace_writes(NULL); }
     }
     for (int k = 0; k < p->nenable; k++) p->enable_fn[k](on, p->enable_user[k]);
     g_cur = was;
 }
 static int api_on_exit(psp2i_event_fn fn, void *user)  { return pend(P_EXIT, 0, (void *)fn, user); }
-
-/* ---- the chains ---- */
 
 static void run_link(slot_t *s, int depth, uint32_t target, void (*next)(psp2i_call *), void (*orig)(void)) {
     psp2i_call c;
@@ -377,7 +347,6 @@ static void run_link(slot_t *s, int depth, uint32_t target, void (*next)(psp2i_c
     g_cur = was;
 }
 
-/* The next plugin down the chain that is on, below `depth`; -1 none. */
 static int next_on(const slot_t *s, int depth) {
     for (int d = depth - 1; d >= 0; d--) if (g_plug[s->link[d].plugin].on) return d;
     return -1;
@@ -385,7 +354,7 @@ static int next_on(const slot_t *s, int depth) {
 
 static void fw_base(slot_t *s) {
     if (s->prev_fw) s->prev_fw();
-    else psp_ret(0);                  /* a NID nothing handled before */
+    else psp_ret(0);
 }
 
 static void hk_base(slot_t *s, void (*orig)(void)) {
@@ -415,8 +384,7 @@ static void fw_run(int k) {
     else fw_base(s);
 }
 
-/* Hooked game functions by address: open addressing, rebuilt as it grows. */
-static int *g_hk_map;                 /* index + 1 into g_hk; 0 = empty */
+static int *g_hk_map;
 static uint32_t g_hk_mask;
 
 static uint32_t hk_hash(uint32_t a) { return ((a >> 2) * 2654435761u) & g_hk_mask; }
@@ -446,7 +414,6 @@ static int hk_map_rebuild(void) {
     return 1;
 }
 
-/* The one handler of every hooked game function: psp_hook_addr names it. */
 static void hk_any(void (*orig)(void)) {
     slot_t *s = hk_slot(psp_hook_addr);
     if (!s) { orig(); return; }
@@ -455,7 +422,6 @@ static void hk_any(void (*orig)(void)) {
     else hk_base(s, orig);
 }
 
-/* One fixed function per slot (the toolkit's handlers take no context). */
 #define FW(n) static void fw_##n(void) { fw_run(n); }
 #define EACH(X) \
     X(0)  X(1)  X(2)  X(3)  X(4)  X(5)  X(6)  X(7)  X(8)  X(9)  X(10) X(11) X(12) X(13) X(14) X(15) \
@@ -503,7 +469,7 @@ static int add_hook_link(uint32_t addr, psp2i_hook_fn fn, void *user, int plugin
         s->target = addr;
         g_hk[g_nhk++] = s;
         if (!hk_map_rebuild()) { free(s); g_nhk--; return -1; }
-        s->prev_hook = psp_hook_find(addr);       /* the port's own hook, if any */
+        s->prev_hook = psp_hook_find(addr);
         psp_hook_set(addr, hk_any);
     }
     return push_link(s, fn, user, plugin);
@@ -533,8 +499,6 @@ static void commit(int plugin) {
     fprintf(stderr, "plugins: %s %s loaded (%s): %d firmware overrides, %d function hooks\n",
             g_plug[plugin].name, g_plug[plugin].version, g_plug[plugin].file, nf, nh);
 }
-
-/* ---- SHA-256 (FIPS 180-4): a plugin file's identity ---- */
 
 typedef struct { uint32_t h[8]; uint8_t buf[64]; uint64_t len; uint32_t n; } sha256_t;
 
@@ -613,8 +577,6 @@ static int file_sha256(const char *path, uint8_t out[32]) {
     return 0;
 }
 
-/* ---- loading ---- */
-
 static void *lib_open(const char *path) {
 #ifdef _WIN32
     return (void *)LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -639,7 +601,6 @@ static void lib_close(void *lib) {
 
 static int cmp_name(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 
-/* `file` is one of the names in g_off. */
 static int switched_off(const char *file) {
     const size_t n = strlen(file);
     for (const char *s = g_off; *s; ) {
@@ -792,7 +753,7 @@ void plugins_load(const char *game_dir, const char *build_name) {
     snprintf(pat, sizeof pat, "%s\\*", g_plugin_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;            /* no plugins folder */
+    if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && (has_ext(fd.cFileName, ".dll") || has_ext(fd.cFileName, ".wasm"))
             && grow((void **)&names, &cap, n, sizeof *names))
@@ -810,7 +771,7 @@ void plugins_load(const char *game_dir, const char *build_name) {
     closedir(d);
 #endif
     if (!n) { free(names); return; }
-    qsort(names, (size_t)n, sizeof names[0], cmp_name);   /* the same order every start */
+    qsort(names, (size_t)n, sizeof names[0], cmp_name);
     fprintf(stderr, "plugins: %d in %s (interface version %d)\n", n, g_plugin_dir, PSP2I_PLUGIN_API_VERSION);
     for (int i = 0; i < n; i++) load_one(names[i].s);
     free(names);
@@ -821,7 +782,7 @@ void plugins_after_boot(void) {
 }
 
 void plugins_vblank(void) {
-    for (int i = 0; i < g_nplug; i++) {                     /* answers to plugins' questions */
+    for (int i = 0; i < g_nplug; i++) {
         ask_t *a = &g_plug[i].ask;
         if (a->state != 3) continue;
         a->state = 0;
@@ -902,8 +863,6 @@ void plugins_enable(int i, int on) {
             on && !g_plug[i].host_ok ? "; stays off in this ad hoc session (the host does not have it)" : "");
 }
 
-/* ---- the port's side of the general services ---- */
-
 void plugins_input(uint32_t held) {
     static uint32_t prev;
     const uint32_t now_down = held & ~prev;
@@ -928,7 +887,7 @@ int plugins_ask_next(int *who, const char **title, const char **o1, const char *
 void plugins_ask_answer(int who, int answer) {
     if (who < 0 || who >= g_nplug || g_plug[who].ask.state != 2) return;
     g_plug[who].ask.answer = answer == 1 || answer == 2 ? answer : 0;
-    g_plug[who].ask.state = 3;                 /* given to the plugin on the game thread (plugins_vblank) */
+    g_plug[who].ask.state = 3;
 }
 
 int plugins_overlay_line(int k, const char **text, uint32_t *rgb) {

@@ -1,15 +1,4 @@
-/* Function-activity recorder: which game functions run during an action.
- *
- * F9 starts a recording, F9 again stops it and writes func_counts_N.txt next
- * to the exe: every recompiled function entered meanwhile, with its call
- * count and calls per second, most called first. Comparing a recording made
- * during an action (an NPC turning, an effect playing) with one made in the
- * same place without it shows the functions that drive that action -- the
- * way to find code with no symbols to search by.
- *
- * It needs the trace build (PSP2I_TRACE: the generated code reports every
- * function entry); in a normal build the recording comes out empty and says
- * so. */
+
 #include "functrace.h"
 #include "gamelog.h"
 #include "logfile.h"
@@ -24,7 +13,7 @@
 #include <psprecomp/cpu.h>
 #include <psprecomp/mem.h>
 
-#define FT_SLOTS (1u << 17)                 /* power of two, well above the game's function count */
+#define FT_SLOTS (1u << 17)
 
 typedef struct { uint32_t addr, count; } ft_slot;
 
@@ -40,16 +29,13 @@ static void enter(uint32_t addr) {
     uint32_t i = (addr * 2654435761u) & (FT_SLOTS - 1);
     while (g_slots[i].addr && g_slots[i].addr != addr) i = (i + 1) & (FT_SLOTS - 1);
     if (!g_slots[i].addr) {
-        if (g_used >= FT_SLOTS - FT_SLOTS / 8) return;   /* full: stop adding (never in practice) */
+        if (g_used >= FT_SLOTS - FT_SLOTS / 8) return;
         g_slots[i].addr = addr;
         g_used++;
     }
     g_slots[i].count++;
 }
 
-/* While recording, also log the NPC look-at (0x08A75624) frame by frame to
- * lookat_N.txt: the remaining angle, the step and the joint angles at each of
- * its decision points, to see why it turns too far at 60 fps. */
 #define LA_MAX_LINES 200000
 
 static FILE *g_la;
@@ -63,43 +49,43 @@ static void lookat_mark(uint32_t addr) {
     const uint32_t s0 = r[PSP_REG_S0], sp = r[PSP_REG_SP];
     const unsigned long long f = (unsigned long long)psp_display_flips();
     switch (addr) {
-    case 0x08A75624u:                       /* entry: a0 = look-at state */
+    case 0x08A75624u:
         fprintf(g_la, "%llu %08X enter state=%d flags=%X yaw=%d,%d,%d pitch=%d,%d,%d\n", f, r[PSP_REG_A0],
                 rd(r[PSP_REG_A0] + 96), rd(r[PSP_REG_A0] + 92), rd(r[PSP_REG_A0] + 24), rd(r[PSP_REG_A0] + 52),
                 rd(r[PSP_REG_A0] + 80), rd(r[PSP_REG_A0] + 20), rd(r[PSP_REG_A0] + 48), rd(r[PSP_REG_A0] + 76));
         break;
-    case 0x08A756ECu:                       /* yaw: s2 remaining, s1 step */
+    case 0x08A756ECu:
         fprintf(g_la, "%llu %08X yaw rem=%d step=%d meas=%d target=%d,%d\n", f, s0, (int32_t)r[PSP_REG_S2],
                 (int32_t)r[PSP_REG_S1], rd(s0 + 12), rd(sp), rd(sp + 4));
         break;
-    case 0x08A75788u:                       /* yaw within the finish threshold: snap */
+    case 0x08A75788u:
         fprintf(g_la, "%llu %08X yaw snap rem=%d\n", f, s0, (int32_t)r[PSP_REG_S2]);
         break;
-    case 0x08A757D0u:                       /* yaw done (snapped, or turn limit reached) */
+    case 0x08A757D0u:
         fprintf(g_la, "%llu %08X yaw done\n", f, s0);
         break;
-    case 0x08A75850u:                       /* pitch: s3 remaining, s1 step */
+    case 0x08A75850u:
         fprintf(g_la, "%llu %08X pitch rem=%d step=%d meas=%d acc=%d\n", f, s0, (int32_t)r[PSP_REG_S3],
                 (int32_t)r[PSP_REG_S1], rd(s0 + 8), rd(r[PSP_REG_S2] + 16));
         break;
-    case 0x08A758C4u:                       /* not state 1: returning to neutral (state 2) */
+    case 0x08A758C4u:
         fprintf(g_la, "%llu %08X back\n", f, s0);
         break;
-    case 0x08A537B4u: {                     /* body turn start: a0 turn state, a1 object, a2 target, a3 speed, t0 threshold */
+    case 0x08A537B4u: {
         const uint32_t obj = r[PSP_REG_A1];
         fprintf(g_la, "%llu %08X turn start obj=%08X target=%d speed=%d threshold=%d facing=%d caller=%08X\n", f,
                 r[PSP_REG_A0], obj, (int32_t)r[PSP_REG_A2], (int32_t)r[PSP_REG_A3], (int32_t)r[PSP_REG_T0],
                 obj ? rd(obj + 320) : 0, r[PSP_REG_RA] - 8);
         break;
     }
-    case 0x08A53494u: {                     /* body turn update, logged while turning (flag 4) */
+    case 0x08A53494u: {
         const uint32_t ts = r[PSP_REG_A0], obj = r[PSP_REG_A1];
         if (!obj || !(psp_read32(ts + 4) & 4)) return;
         fprintf(g_la, "%llu %08X turn obj=%08X target=%d step=%d facing=%d flags=%X\n", f, ts, obj, rd(ts + 20),
                 rd(ts + 36), rd(obj + 320), psp_read32(ts + 4));
         break;
     }
-    case 0x08A53670u:                       /* body turn within one step: snap to the target, done */
+    case 0x08A53670u:
         fprintf(g_la, "%llu %08X turn snap\n", f, r[PSP_REG_S1]);
         break;
     default: return;
@@ -161,7 +147,6 @@ void functrace_toggle(void) {
     g_flips0 = psp_display_flips();
     char path[800];
     char name[40];
-    /* the next number with no func_counts_N.txt yet: earlier runs' are kept */
     for (FILE *old;; fclose(old)) {
         snprintf(name, sizeof name, "func_counts_%d.txt", ++g_files);
         log_path(path, sizeof path, g_dir, name);

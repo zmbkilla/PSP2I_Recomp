@@ -1,15 +1,4 @@
-/* The game's own debug messages.
- *
- * PSP2i keeps its debug printf calls (0x0886EA30) in the release build, but
- * the function is a stub that discards them. Hooked at entry (port/hooks.txt),
- * the message is formatted here from the game's arguments and written to
- * game_log.txt next to the exe -- the game narrating what it is doing, e.g.
- * "TPspNpMatching2::getWorldInfoListCb(): ...". A line repeated back to back
- * is written once with a count.
- *
- * Arguments follow the PSP EABI: a1..a3, t0..t3, then the caller's stack; a
- * 64-bit value takes an even/odd register pair (or an 8-byte-aligned stack
- * slot). */
+
 
 #include "gamelog.h"
 #include "logfile.h"
@@ -33,22 +22,21 @@ static char g_dir[600];
 static char g_last[1024];
 static unsigned g_repeat;
 
-typedef struct { int slot; } va;          /* next argument slot: 0 = $a1 */
+typedef struct { int slot; } va;
 
 static uint32_t arg32(va *v) {
     const int s = v->slot++;
-    if (s < 7) return psp_cpu.r[5 + s];   /* $a1..$a3 = r5..r7, $t0..$t3 = r8..r11 */
+    if (s < 7) return psp_cpu.r[5 + s];
     return psp_read32(psp_cpu.r[29] + (uint32_t)(s - 7) * 4u);
 }
 
 static uint64_t arg64(va *v) {
-    if (v->slot < 7) { if ((5 + v->slot) & 1) v->slot++; }   /* even register first */
-    else if ((v->slot - 7) & 1) v->slot++;                    /* 8-byte stack slot */
+    if (v->slot < 7) { if ((5 + v->slot) & 1) v->slot++; }
+    else if ((v->slot - 7) & 1) v->slot++;
     const uint64_t lo = arg32(v), hi = arg32(v);
     return lo | hi << 32;
 }
 
-/* printf with the guest's format and arguments. */
 static void format(char *out, size_t cap, uint32_t fmt_addr) {
     char fmt[512];
     psp_str(fmt_addr, fmt, sizeof fmt);
@@ -98,7 +86,7 @@ static void format(char *out, size_t cap, uint32_t fmt_addr) {
             snprintf(piece, sizeof piece, spec, s);
             break;
         }
-        case 'f': case 'g': case 'e': {               /* doubles: an even register pair */
+        case 'f': case 'g': case 'e': {
             uint64_t bits = arg64(&v);
             double d;
             memcpy(&d, &bits, 8);
@@ -143,7 +131,7 @@ static void hook_printf(void (*original)(void)) {
             emit(line, 1);
         }
     }
-    original();                                   /* the stub: returns */
+    original();
 }
 
 static void logf_line(const char *fmt, ...) {
@@ -164,17 +152,6 @@ void gamelog_note(const char *fmt, ...) {
     logf_line("%s", line);
 }
 
-/* ---- the game's own error reports and hang loops ----------------------------
- * 0x08D3F3B4 report(fmt, ...) and 0x08D3F418 fatal(fmt, ...) format a message
- * (vsnprintf 0x08DF8B94) for an error-report object; fatal() then spins in
- * `j self` at 0x08D3F470. 0x08D4C5C0 (pattern key: index*?+...) reports "Large
- * PatternIndex Error." for an index above 10000 and spins at 0x08D4C604.
- * 0x08B8D840 is `break` + `j self` after a failed check. On a PSP these loops
- * freeze the game; recompiled, `j self` is a self call, so they overflowed
- * the host stack (exception 0xC00000FD). Now: log, then park the thread. */
-
-/* The format string with its integer/string arguments filled in (a1..a3,
- * t0..t3); floats print as <float>. */
 static void format_guest(char *out, size_t cap, uint32_t fmt_addr, int first_arg_reg) {
     char fmt[256];
     psp_str(fmt_addr, fmt, sizeof fmt);
@@ -218,9 +195,6 @@ static void hook_game_fatal(void (*original)(void)) {
     original();
 }
 
-/* __cxa_pure_virtual: a virtual call on an object being destroyed (its vtable
- * already the base class's). The game would print "pure virtual method called"
- * and abort; log the object and the callers, and return 0 instead. */
 static void hook_pure_virtual(void (*original)(void)) {
     (void)original;
     static int count;
@@ -237,7 +211,7 @@ static void hook_pure_virtual(void (*original)(void)) {
 
 static void hook_pattern_key(void (*original)(void)) {
     const int32_t index = (int32_t)psp_cpu.r[4];
-    if (index > 10000) {                /* the game's own "Large PatternIndex Error." case; -1 is normal ("no pattern") */
+    if (index > 10000) {
         char where[400] = "";
         game_stack(where, sizeof where, 16);
         logf_line("[game error] pattern key: index %d (limit 10000), a1 %d, f12 %f, a2 0x%08X a3 0x%08X  [game: %s]",
@@ -246,8 +220,6 @@ static void hook_pattern_key(void (*original)(void)) {
     original();
 }
 
-/* A hang loop: log it once with the stack, then wait for vblanks forever --
- * the thread stops as it would on a PSP, the window and the log stay alive. */
 static void park_hang(uint32_t at) {
     char where[400] = "";
     game_stack(where, sizeof where, 16);
@@ -263,12 +235,7 @@ static void hook_hang_pattern(void (*original)(void)) { (void)original; park_han
 static void hook_hang_break(void (*original)(void))   { (void)original; park_hang(0x08B8D840u); }
 
 #ifndef PSP2I_PROD
-/* ---- effects that do not appear (spells that do not fire) --------------------
- * 0x08AE4FFC plays an effect from a loaded resource and returns its handle,
- * or -1 (a loading/pause state, no resource, or none made); the effect object
- * (188 bytes) comes from the game's allocator 0x08D5D46C, which returns 0 when
- * its heap is out. Both failures are logged with the game's stack, so a run
- * where a spell does not fire shows which it is. */
+
 static unsigned g_fx_fails, g_alloc_fails;
 
 static void hook_play_effect(void (*original)(void)) {
@@ -283,10 +250,6 @@ static void hook_play_effect(void (*original)(void)) {
               (unsigned long long)psp_sched_vblank_count(), where);
 }
 
-/* The DLC item scanner (0x08CBC59C, a0 = its state, a1 = 1 PSP2i / 2 PSP2
- * folder): it lists ms0:/PSP/GAME/<id>/ only while its item count
- * (a0 + 0x28000 + 16284) is below 600. Logged: the count going in, and the
- * result (1 done, 0 failed). */
 static void hook_dlc_scan(void (*original)(void)) {
     static int n;
     const uint32_t st = psp_cpu.r[4], which = psp_cpu.r[5];
@@ -300,7 +263,6 @@ static void hook_dlc_scan(void (*original)(void)) {
 
 static void hook_alloc(void (*original)(void)) {
     const uint32_t size = psp_cpu.r[4], align = psp_cpu.r[5], ra = psp_cpu.r[31];
-    /* the code that asked: past the malloc wrappers 0x08D5D3FC / 0x08D5D434, which keep their ra at 0($sp) */
     const uint32_t caller = (ra >= 0x08D5D3FCu && ra < 0x08D5D46Cu ? psp_read32(psp_cpu.r[29]) : ra) - 8;
     original();
     lifetime_alloc(psp_cpu.r[2], size, caller);
@@ -318,7 +280,7 @@ static void atrac_line(const char *line) { logf_line("[atrac] %s", line); }
 void gamelog_init(const char *exe_dir) {
     snprintf(g_dir, sizeof g_dir, "%s", exe_dir);
     psp_hook_set(FN_GAME_PRINTF, hook_printf);
-    psp_hook_set(0x08D99A88u, hook_printf);       /* the network module's own printf */
+    psp_hook_set(0x08D99A88u, hook_printf);
     psp_hook_set(0x08D3F3B4u, hook_game_report);
     psp_hook_set(0x08D3F418u, hook_game_fatal);
     psp_hook_set(0x08D4C5C0u, hook_pattern_key);

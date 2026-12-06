@@ -1,55 +1,4 @@
-/* Frame-rate audit: finds game logic that counts frames or vblanks instead of
- * time -- what runs too fast at 60 / 120 fps (or too slow).
- *
- * PSP2i is frame-rate aware where it uses its timing state (dt = 1/fps, the
- * 30 Hz step 30/fps; framerate.c), but code that adds a constant per frame,
- * or counts vblanks as 1/60 s, speeds up with the frame rate: at 60 fps twice
- * as fast, at 120 fps four times (per frame) or twice (per vblank: the
- * display refreshes at 120 Hz there). Two tools find it:
- *
- * 1. The vblank-use census (always on). The runtime reports every
- *    sceDisplayWaitVblank* and sceDisplayGetVcount with its caller
- *    (psp_display_set_vblank_use_hook). Each new calling site is logged once
- *    in game_log.txt with the game's call stack ("[rate] vblank wait at
- *    ..."), and at 60 / 120 fps a summary every 30 s gives the actual frame
- *    rate and the busiest sites per second. Only the frame function
- *    (0x08B85AB0, framerate.c) is meant to pace by vblanks; another site
- *    waiting in a loop is a fade or delay that runs faster at 120 Hz.
- *
- * 2. The audit (F7). Hold still or keep doing one thing (idle in a lobby with
- *    NPCs and effects moving, or an attack combo on repeat), press F7 and
- *    keep doing it for ~10 s:
- *      - 3 s at the current target (120 if it is 30): game RAM sampled three
- *        times, 1.5 s apart;
- *      - the target switched to 30, 1.5 s to settle, 3 s sampled again;
- *      - the target put back, then 1.5 s of write tracing on the suspects.
- *    Every word that changed steadily (the same direction, at a similar
- *    pace, in both halves of both phases) has a rate per second in each
- *    phase; their ratio says what drives it:
- *      ~1                     time-based: right at any frame rate
- *      ~frames_A / frames_B   advanced per frame: too fast at the higher rate
- *      ~vblanks_A / vblanks_B advanced per vblank (only differs at 120)
- *    logs/rate_audit_N.txt lists the per-frame and per-vblank values (address,
- *    float or int, both rates, the ratio), the game functions that wrote the
- *    first of them during the trace, and the vblank-use sites of both phases.
- *    Nearby addresses are usually one object; the writer stacks say which
- *    code to fix (as fixes.txt did for the NPC arrival radius at 60 fps).
- *
- * 3. The press audit (F6), for motion that only follows a button press (a
- *    menu slide, the character select's carousel): the screen asks for one
- *    press at the current target (120 at 30), then one at 30, then one more.
- *    After each of the first two, RAM is compared every ~33 ms for 2.5 s:
- *    every word that changed, from when to when after the press. A word that
- *    settles in both is part of what the press set moving; how long it moved
- *    at A over how long at B says what times it -- ~1 time, ~frames_B /
- *    frames_A (0.25 at 120 vs 30) frames, ~0.5 vblanks. The third press is
- *    write-traced for the frame-timed ones' writers. logs/press_audit_N.txt.
- *
- * 4. The rate count (debug_run.bat ratecount, in a build generated with
- *    allegrexrecomp emit --count count_sites.txt): runs per second of chosen
- *    code sites at 120 and at 30 while the player plays; logs/rate_count_N.txt.
- *
- * Development builds only (main.c leaves it out of the community build). */
+
 
 #include "rateaudit.h"
 #include "framerate.h"
@@ -64,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-int game_stack(char *out, size_t cap, int max_frames);     /* main.c */
+int game_stack(char *out, size_t cap, int max_frames);
 
 #define RAM_BASE 0x08800000u
 #define RAM_SIZE 0x01800000u
@@ -72,7 +21,6 @@ int game_stack(char *out, size_t cap, int max_frames);     /* main.c */
 
 static char g_dir[600];
 
-/* logs/<prefix>_N.txt with the first N not taken yet (earlier runs are kept). */
 static int next_log(char *path, size_t cap, const char *prefix) {
     for (int n = 1; n < 10000; n++) {
         char name[64];
@@ -85,13 +33,11 @@ static int next_log(char *path, size_t cap, const char *prefix) {
     return 0;
 }
 
-/* ---- the vblank-use census -------------------------------------------------- */
-
 #define MAX_SITES 128
 typedef struct { uint32_t ra; int kind; uint64_t n, phase[2]; } site;
 static site g_site[MAX_SITES];
 static int  g_nsites;
-static int  g_phase = -1;                /* the audit phase counting (0 = A, 1 = B), -1 = none */
+static int  g_phase = -1;
 
 static void vblank_use(int kind, uint32_t ra) {
     int i = 0;
@@ -112,22 +58,20 @@ static void vblank_use(int kind, uint32_t ra) {
     if (g_phase >= 0) g_site[i].phase[g_phase]++;
 }
 
-/* ---- the audit ---------------------------------------------------------------- */
-
 typedef struct { uint32_t addr; uint8_t is_float; double rate, v0, v1; } steady;
 typedef struct { steady *v; size_t n, cap; double secs, fps; int target, hz; uint64_t flips0; } phase;
 
 enum { A_IDLE, A_SETTLE_A, A_SNAP_A, A_SETTLE_B, A_SNAP_B, A_TRACE };
 static int g_state = A_IDLE;
-static uint64_t g_t0;                    /* host us: the current step's start */
-static int g_snaps;                      /* snapshots taken in this phase */
+static uint64_t g_t0;
+static int g_snaps;
 static uint32_t *g_snap[3];
 static uint64_t g_snap_t[3];
 static phase g_ph[2];
-static int g_restore;                    /* the target to go back to */
+static int g_restore;
 static int g_runs;
 static char g_status[96];
-static int g_rc_on;                      /* the rate count (debug_run.bat ratecount, PSP2I_RATECOUNT) */
+static int g_rc_on;
 
 #define SETTLE_US 1500000u
 #define SNAP_GAP_US 1500000u
@@ -136,7 +80,7 @@ static int g_rc_on;                      /* the rate count (debug_run.bat rateco
 static int plausible_float(uint32_t w) {
     if (w == 0 || w == 0x80000000u) return 1;
     const uint32_t e = (w >> 23) & 0xFF;
-    return e >= 127 - 20 && e <= 127 + 24;               /* about 1e-6 .. 1.6e7 */
+    return e >= 127 - 20 && e <= 127 + 24;
 }
 static double as_float(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }
 
@@ -150,8 +94,6 @@ static void push(phase *p, steady s) {
     p->v[p->n++] = s;
 }
 
-/* Steadily changing words between the three snapshots: the same direction and
- * a similar pace in both halves. */
 static void analyze(phase *p) {
     p->n = 0;
     const double secs = (double)(g_snap_t[2] - g_snap_t[0]) / 1e6;
@@ -165,7 +107,7 @@ static void analyze(phase *p) {
             x = as_float(a[i]); y = as_float(b[i]); z = as_float(c[i]); fl = 1;
         } else {
             x = (double)(int32_t)a[i]; y = (double)(int32_t)b[i]; z = (double)(int32_t)c[i]; fl = 0;
-            if (fabs(z - x) > 1e6 || ((a[i] >> 24) >= 0x08 && (a[i] >> 24) <= 0x0A)) continue;   /* not a counter / a pointer */
+            if (fabs(z - x) > 1e6 || ((a[i] >> 24) >= 0x08 && (a[i] >> 24) <= 0x0A)) continue;
         }
         const double d1 = y - x, d2 = z - y;
         if (d1 == 0 || d2 == 0 || (d1 > 0) != (d2 > 0)) continue;
@@ -194,19 +136,16 @@ static const steady *find(const phase *p, uint32_t addr) {
     return lo < p->n && p->v[lo].addr == addr ? &p->v[lo] : NULL;
 }
 
-/* The suspects whose writers are traced: one per 64-byte block, frame-locked first. */
 #define MAX_SUSPECTS 32
 static uint32_t g_sus[MAX_SUSPECTS];
 static char *g_sus_stack[MAX_SUSPECTS];
 static int g_nsus;
 
-/* The press audit's curves: every write to a suspect after the traced
- * presses (C at the higher rate, D at 30): ms after the press, the value. */
 #define CURVE_POINTS 96
 typedef struct { uint16_t ms; uint32_t v; } curve_pt;
 static curve_pt g_curve[2][MAX_SUSPECTS][CURVE_POINTS];
 static int g_ncurve[2][MAX_SUSPECTS];
-static int g_curve_phase = -1;           /* 0 = C, 1 = D, -1 = not recording */
+static int g_curve_phase = -1;
 static uint64_t g_curve_t0;
 
 static void trace_write(uint32_t addr, uint32_t width, uint32_t value) {
@@ -217,7 +156,7 @@ static void trace_write(uint32_t addr, uint32_t width, uint32_t value) {
             int *n = &g_ncurve[g_curve_phase][i];
             const uint32_t ms = (uint32_t)((psp_sched_now_us() - g_curve_t0) / 1000u);
             curve_pt *last = *n ? &g_curve[g_curve_phase][i][*n - 1] : NULL;
-            if (!last || last->v != value) {                  /* changes only */
+            if (!last || last->v != value) {
                 if (*n < CURVE_POINTS) { g_curve[g_curve_phase][i][*n].ms = (uint16_t)(ms > 65535 ? 65535 : ms); g_curve[g_curve_phase][i][*n].v = value; (*n)++; }
             }
         }
@@ -245,7 +184,6 @@ static int by_addr(const void *x, const void *y) {
     return a < b ? -1 : a > b;
 }
 
-/* After phase B: the suspects for the write trace. */
 static void pick_suspects(void) {
     const phase *A = &g_ph[0], *B = &g_ph[1];
     const double fr = A->fps / (B->fps > 0 ? B->fps : 1), vr = (double)A->hz / B->hz;
@@ -323,7 +261,6 @@ static void begin_phase(int k) {
     for (int i = 0; i < g_nsites; i++) g_site[i].phase[k] = 0;
 }
 
-/* One step of a phase's snapshots; 1 when the phase is done. */
 static int snap_step(int k, uint64_t now) {
     if (g_snaps < 3 && now >= g_t0 + (uint64_t)g_snaps * SNAP_GAP_US) {
         if (snapshot(g_snaps) != 0) { gamelog_note("[rate] audit: out of memory for the RAM snapshots"); g_state = A_IDLE; return 0; }
@@ -341,30 +278,28 @@ static int press_busy(void);
 void rateaudit_start(void) {
     if (g_state != A_IDLE || press_busy() || g_rc_on) return;
     g_restore = framerate_target();
-    if (g_restore == 30) framerate_set(120);              /* at 30: compare 120 with it */
+    if (g_restore == 30) framerate_set(120);
     g_state = A_SETTLE_A;
     g_t0 = psp_sched_now_us();
     gamelog_note("[rate] audit started (target %d fps): keep doing the same thing for ~10 s", g_restore);
 }
 
-/* ---- the press audit ------------------------------------------------------------ */
-
-#define PRESS_MS      2500u              /* recorded after each press */
-#define PRESS_SAMPLE  33000u             /* us between RAM comparisons */
-#define PRESS_SETTLED 300u               /* ms before the end: still moving then = not settled */
-#define PRESS_BUTTONS 0xF3F9u            /* D-pad, face buttons, L/R, Start, Select */
+#define PRESS_MS      2500u
+#define PRESS_SAMPLE  33000u
+#define PRESS_SETTLED 300u
+#define PRESS_BUTTONS 0xF3F9u
 
 enum { P_IDLE, P_WAIT_A, P_REC_A, P_SETTLE_B, P_WAIT_B, P_REC_B, P_SETTLE_C, P_WAIT_C, P_TRACE, P_SETTLE_D, P_WAIT_D, P_TRACE_D };
 static int g_pstate = P_IDLE;
-static uint64_t g_pt0;                   /* host us: the press, or the step's start */
+static uint64_t g_pt0;
 static uint64_t g_psample;
-static uint32_t *g_prev;                 /* RAM as of the last comparison */
-static uint16_t *g_first[2], *g_last[2]; /* per word: ms after the press of the first / last change (0 = none) */
-static uint8_t *g_nchg[2];               /* per word: samples that saw it change (saturating) */
+static uint32_t *g_prev;
+static uint16_t *g_first[2], *g_last[2];
+static uint8_t *g_nchg[2];
 static int g_ptarget[2], g_phz[2];
 static uint64_t g_pflips[2];
 static double g_pfps[2];
-static uint32_t g_pbuttons;              /* the buttons last vblank */
+static uint32_t g_pbuttons;
 static int g_pruns;
 static int press_busy(void) { return g_pstate != P_IDLE; }
 
@@ -405,8 +340,6 @@ static void press_begin(int k, uint64_t now) {
     g_pt0 = g_psample = now;
 }
 
-/* One comparison: the words changed since the last, stamped. 1 when the
- * recording is over. */
 static int press_sample(int k, uint64_t now) {
     if (now - g_psample < PRESS_SAMPLE) return 0;
     g_psample = now;
@@ -431,15 +364,14 @@ static int press_sample(int k, uint64_t now) {
 
 enum { PK_FRAME, PK_VBLANK, PK_TIME, PK_OTHER };
 
-/* A word that moved after both presses and stopped well before the end. */
 static int press_both(uint32_t i) {
     return g_first[0][i] && g_first[1][i] && g_last[0][i] + PRESS_SETTLED < PRESS_MS && g_last[1][i] + PRESS_SETTLED < PRESS_MS
-        && g_last[1][i] >= 120;                          /* B long enough to time */
+        && g_last[1][i] >= 120;
 }
 
 static int press_class(uint32_t i, double fr, double vr) {
-    const double r = (double)g_last[0][i] / g_last[1][i];   /* how long it moved, A over B */
-    if (fabs(r * fr - 1.0) < 0.3) return PK_FRAME;          /* A shorter by the frame-rate ratio */
+    const double r = (double)g_last[0][i] / g_last[1][i];
+    if (fabs(r * fr - 1.0) < 0.3) return PK_FRAME;
     if (fabs(vr - 1.0) > 0.3 && fabs(r * vr - 1.0) < 0.3) return PK_VBLANK;
     if (fabs(r - 1.0) < 0.25) return PK_TIME;
     return PK_OTHER;
@@ -449,8 +381,7 @@ static int press_moving(uint32_t i);
 
 static void press_suspects(double fr, double vr) {
     g_nsus = 0;
-    /* moving frame-, vblank- and otherwise-timed words first (OTHER: e.g. motion that
-     * finishes later at the higher rate), then the rest of frame and vblank */
+
     static const int WANT[5] = { PK_FRAME, PK_VBLANK, PK_OTHER, PK_FRAME, PK_VBLANK };
     for (int pass = 0; pass < 5 && g_nsus < MAX_SUSPECTS; pass++)
         for (uint32_t i = 0; i < RAM_WORDS && g_nsus < MAX_SUSPECTS; i++) {
@@ -465,8 +396,6 @@ static void press_suspects(double fr, double vr) {
     for (int i = 0; i < MAX_SUSPECTS; i++) { free(g_sus_stack[i]); g_sus_stack[i] = NULL; }
 }
 
-/* Words that moved (changed in several samples) count for more than one-off
- * changes (a model or a texture swapped in): they are what a slide is. */
 #define MOVING 3
 
 static int press_moving(uint32_t i) { return g_nchg[0][i] >= MOVING && g_nchg[1][i] >= MOVING; }
@@ -500,7 +429,6 @@ static void press_report(double fr, double vr) {
                                           "TIME-TIMED (right)", "OTHER" };
     run *runs = (run *)malloc(sizeof(run) * 65536);
     for (int want = PK_FRAME; want <= PK_OTHER && runs; want++) {
-        /* runs of neighbouring words (gaps up to 32 bytes) of this kind */
         int nr = 0;
         for (uint32_t i = 0; i < RAM_WORDS; i++) {
             if (!press_both(i) || press_class(i, fr, vr) != want) continue;
@@ -529,7 +457,6 @@ static void press_report(double fr, double vr) {
             fprintf(f, "0x%08X 0x%08X %6d %6d %6d %6u-%-6u %6u-%-6u\n", runs[k].start, runs[k].end + 3, runs[k].words,
                     runs[k].moving, runs[k].floats, runs[k].a0, runs[k].a1, runs[k].b0, runs[k].b1);
         if (want == PK_TIME) continue;
-        /* the moving words themselves */
         fprintf(f, "-- moving words --\n%-10s %13s %13s %9s %6s  %s\n", "address", "A ms", "B ms", "samples", "last", "now (hex / float)");
         int shown = 0;
         for (uint32_t i = 0; i < RAM_WORDS && shown < 400; i++) {
@@ -578,7 +505,6 @@ void rateaudit_start_press(void) {
     gamelog_note("[rate] press audit started (target %d fps): press a button once when asked, three times", g_restore);
 }
 
-/* Waiting for a press: 30 s, then the audit gives up. */
 static int press_wait(uint64_t now, const char *what) {
     snprintf(g_status, sizeof g_status, "PRESS AUDIT: %s", what);
     if (now - g_pt0 > 30000000u) {
@@ -621,7 +547,7 @@ static void press_step(uint64_t now) {
     case P_REC_B:
         snprintf(g_status, sizeof g_status, "PRESS AUDIT: RECORDING (DON'T PRESS)");
         if (!press_sample(1, now)) return;
-        framerate_set(g_restore == 30 ? 120 : g_restore);  /* the trace at the higher rate */
+        framerate_set(g_restore == 30 ? 120 : g_restore);
         g_pt0 = now;
         g_pstate = P_SETTLE_C;
         return;
@@ -649,7 +575,7 @@ static void press_step(uint64_t now) {
         if (now - g_pt0 < (uint64_t)PRESS_MS * 1000u) return;
         g_curve_phase = -1;
         psp_mem_trace_writes(NULL);
-        framerate_set(30);                        /* press D: the same curves at 30 */
+        framerate_set(30);
         g_pt0 = now;
         g_pstate = P_SETTLE_D;
         return;
@@ -683,34 +609,22 @@ static void press_step(uint64_t now) {
     }
 }
 
-/* ---- the rate count (debug_run.bat ratecount; a build generated with emit --count) ----
- *
- * The game's code at count_sites.txt carries execution counters (mem.h
- * psp_count_hit). While the player plays normally, the target switches
- * between 120 and 30 fps every few seconds; each window settles first, then
- * counts. A window at 120 and the one at 30 after it make a pair; a site
- * counts in the pairs where it ran in both windows (the same scene at both
- * rates). Its runs per second at 120 over those at 30, against the frame
- * rates of the same windows: ~the frame-rate ratio = runs every frame, ~1 =
- * runs on time (the game's 30 Hz tick, or an event). logs/rate_count_N.txt,
- * rewritten after every pair. */
-
 #define RC_SETTLE_US  1000000u
 #define RC_WINDOW_US  5000000u
 #define RC_HI         120
 
 typedef struct { uint64_t hits[2], any[2]; double secs[2], frames[2]; uint32_t pairs; } rc_site;
-static int g_rc_phase;                   /* 0 = the window at 120, 1 = at 30 */
-static int g_rc_counting;                /* 0 = settling, 1 = counting */
-static int g_rc_spoiled;                 /* the target changed during this pair: not used */
+static int g_rc_phase;
+static int g_rc_counting;
+static int g_rc_spoiled;
 static uint64_t g_rc_t0, g_rc_flips0;
-static uint64_t *g_rc_start;             /* psp_count_n when the window started counting */
-static uint32_t *g_rc_win[2];            /* this pair's runs per site, per window */
+static uint64_t *g_rc_start;
+static uint32_t *g_rc_win[2];
 static double g_rc_wsecs[2], g_rc_wframes[2];
 static rc_site *g_rc;
 static int g_rc_pairs, g_rc_spoilt_pairs, g_rc_runs;
 static double g_rc_secs[2], g_rc_frames[2];
-static uint32_t g_rc_file[PSP_COUNT_MAX]; /* count_sites.txt, sorted as the recompiler numbered them */
+static uint32_t g_rc_file[PSP_COUNT_MAX];
 static char g_rc_group[PSP_COUNT_MAX][8];
 static int g_rc_nfile;
 
@@ -729,7 +643,6 @@ static void rc_load_sites(void) {
         g_rc_nfile++;
     }
     fclose(f);
-    /* the recompiler sorts and drops repeats: do the same so the numbers match */
     for (int i = 1; i < g_rc_nfile; i++)
         for (int j = i; j > 0 && g_rc_file[j - 1] > g_rc_file[j]; j--) {
             uint32_t t = g_rc_file[j]; g_rc_file[j] = g_rc_file[j - 1]; g_rc_file[j - 1] = t;
@@ -824,7 +737,7 @@ static void rc_window_end(uint64_t now) {
         g_rc_win[p][k] = d > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)d;
         g_rc[k].any[p] += d;
     }
-    if (p == 1) {                                     /* a pair is complete */
+    if (p == 1) {
         if (g_rc_spoiled) g_rc_spoilt_pairs++;
         else {
             g_rc_pairs++;
@@ -869,7 +782,7 @@ static void rc_init(void) {
     g_rc_on = 1;
     g_rc_phase = 0;
     g_rc_counting = 0;
-    g_rc_t0 = 0;                                      /* set at the first vblank */
+    g_rc_t0 = 0;
     gamelog_note("[rate] rate count on: %d sites, %d fps / 30 fps windows of %.0f s; report %s", g_rc_nfile, RC_HI,
                  RC_WINDOW_US / 1e6, path);
 }
@@ -878,7 +791,7 @@ const char *rateaudit_status(void) { return g_state == A_IDLE && g_pstate == P_I
 
 void rateaudit_vblank(void) {
     const uint64_t now = psp_sched_now_us();
-    {   /* at 60 / 120 fps, every 30 s: the actual rate and the busiest vblank users */
+    {
         static uint64_t last_t, last_flips, last_n[MAX_SITES], last_late;
         if (!last_t) { last_t = now; last_flips = psp_display_flips(); }
         if (now - last_t >= 30000000u) {

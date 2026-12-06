@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
-"""Validate video_decode against FFmpeg. Optional movie can be PMF or H.264.
-Usage: python3 port/tests/check_video_decode.py path/to/video_decode [movie.pmf]
-Requires ffmpeg on PATH. Generated test media contains no game assets.
-"""
 import argparse
 from pathlib import Path
 import subprocess
 import tempfile
 
-
 def run(*args):
     subprocess.run([str(a) for a in args], check=True, timeout=120)
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -52,7 +46,6 @@ def main():
                     if not left:
                         break
             print(f'PASS {source.name}: all decoded pixels and frame count match FFmpeg')
-
 
 if __name__ == '__main__':
     main()

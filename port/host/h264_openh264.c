@@ -1,22 +1,4 @@
-/* H.264 decoding for sceMpeg movies (psp_mpeg_set_video_codec) through
- * Cisco's OpenH264.
- *
- * Cisco's H.264 patent licence covers its prebuilt OpenH264 binary when the
- * binary is downloaded from Cisco onto the machine that runs it, so the DLL
- * is not shipped with the game. On start, in the background:
- *
- *   - openh264-<version>-win64.dll next to the exe is loaded if its SHA-256
- *     is that of Cisco's release;
- *   - if it is missing, and the download is allowed (psp2i_display.ini
- *     openh264=on, the default), Cisco's .bz2 is fetched from
- *     ciscobinary.openh264.org, decompressed (bzip2), checked against the
- *     same SHA-256 and saved there. Nothing is loaded that fails the check.
- *
- * Until the codec is ready, or without it, movies play black with sound.
- * "OpenH264 Video Codec provided by Cisco Systems, Inc."
- *
- * Only the decoder's C interface is used (the headers are fetched by
- * cmake/FetchOpenH264.cmake and must match the DLL's version). */
+
 
 #include "h264_openh264.h"
 
@@ -48,8 +30,6 @@ static const uint8_t DLL_SHA256[32] = {
 static long (*p_create)(ISVCDecoder **);
 static void (*p_destroy)(ISVCDecoder *);
 
-/* ---- the codec ------------------------------------------------------------- */
-
 static void *dec_open(void) {
     ISVCDecoder *d = NULL;
     if (p_create(&d) != 0 || !d) return NULL;
@@ -70,7 +50,7 @@ static int dec_decode(void *h, const uint8_t *au, int size, int64_t pts, psp_vid
     memset(&bi, 0, sizeof bi);
     bi.uiInBsTimeStamp = (unsigned long long)pts;
     if (au) (*d)->DecodeFrameNoDelay(d, au, size, dst, &bi);
-    else    (*d)->FlushFrame(d, dst, &bi);          /* pictures held back for reordering */
+    else    (*d)->FlushFrame(d, dst, &bi);
     if (bi.iBufferStatus != 1 || !dst[0] || !dst[1] || !dst[2]) return 0;
     out->width = bi.UsrData.sSystemBuffer.iWidth;
     out->height = bi.UsrData.sSystemBuffer.iHeight;
@@ -90,8 +70,6 @@ static void dec_close(void *h) {
 }
 
 static const psp_video_codec CODEC = { "OpenH264 2.6.0 (Cisco)", dec_open, dec_decode, dec_close };
-
-/* ---- fetching and checking the DLL ------------------------------------------- */
 
 static int sha256_matches(const uint8_t *p, size_t n) {
     BCRYPT_ALG_HANDLE alg;
@@ -113,7 +91,6 @@ static uint8_t *read_file(const char *path, size_t *len) {
     return buf;
 }
 
-/* GET https://ciscobinary.openh264.org/<the .bz2> into memory. */
 static uint8_t *download(size_t *len) {
     uint8_t *buf = NULL;
     size_t n = 0;
@@ -141,7 +118,6 @@ static uint8_t *download(size_t *len) {
     return buf;
 }
 
-/* Download, decompress, check, save. 0 on success. */
 static int fetch_dll(const char *path) {
     size_t zlen;
     uint8_t *z = download(&zlen);
@@ -172,7 +148,7 @@ static int fetch_dll(const char *path) {
 
 static char g_path[MAX_PATH];
 static int  g_allow;
-static volatile LONG g_state;               /* see h264_openh264_state */
+static volatile LONG g_state;
 
 int h264_openh264_state(void) { return (int)g_state; }
 
