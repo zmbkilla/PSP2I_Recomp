@@ -66,3 +66,5 @@
 0x08D8CA6C   # draw one vertex list of a model (mesh, ...): lists skip the CPU near-plane clip when the renderer clips (host/modelx.c)
 0x08D8BA7C   # view test of one leaf of a model's tree: crossing leaves count as inside, no CPU clip, when the renderer clips (host/modelx.c)
 0x088759D4   # trade counter: may this item be traded (entry a0; 1 yes, 0 no): the item_trading plugin (port/plugins/item_trading)
+0x08B47058   # Obj_SetPeriod360: obj+564 = 360 / trunc(60/fps) frames, divides by 0 at 120: set to 360 / (60/fps) (host/framerate.c)
+0x08A53FB4   # enemy update (slot +8 of ~80 classes): obj+492 += 1 per frame, compared as a frame window (< 15, < 3): counted at 30 Hz (host/framerate.c)

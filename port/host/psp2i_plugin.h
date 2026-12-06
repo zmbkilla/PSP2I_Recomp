@@ -95,10 +95,10 @@ typedef struct psp2i_api {
      * gets registered. 0 = done, -1 = no room. Only from psp2i_plugin_init. */
     int      (*override_firmware)(uint32_t nid, psp2i_hook_fn fn, void *user);
 
-    /* Hook a game function by address. Only functions built with a hook
-     * point fire (the addresses in the port's hooks.txt; is_hookable says
-     * which); adding one needs a port rebuild. 0 = done, -1 = not hookable or
-     * no room. Only from psp2i_plugin_init. */
+    /* Hook a game function by its start address. Every function has a hook
+     * point but the few that pass control to each other in a loop of tail
+     * calls (is_hookable says which). Any number of hooks. 0 = done, -1 = not
+     * hookable or out of memory. Only from psp2i_plugin_init. */
     int      (*hook_function)(uint32_t addr, psp2i_hook_fn fn, void *user);
     int      (*is_hookable)(uint32_t addr);
 

@@ -518,6 +518,75 @@ static void hook_input_repeat(void (*original)(void)) {
     psp_write32(REPEAT_NEXT_AT, next);
 }
 
+/* ## Whole 1/60 s ticks where the game truncates 60 / fps (FPS FIXES)
+ *
+ * Some code takes the 60 / fps step as a whole number: 2 at 30, 1 at 60, but
+ * 0.5 -> 0 at 120 -- a particle burst of 3 x that count (none at 120), a
+ * slide's sub-steps per frame (the slide never moved), a period of 360 / it
+ * frames (a division by 0). Those reads (port/siteload.txt, and the hooks
+ * below) get whole ticks of real frame time instead: g_whole1 per frame (1, 0
+ * at 120: half a tick a frame on average) and g_whole4 per 4-frame block for
+ * code that acts on every 4th frame of an object's own countdown (each
+ * object sees exactly one such frame per block). Equal to 60 / fps whenever
+ * that is whole (30, 60), so the game is unchanged there; any frame rate
+ * gets the right amount over time. g_is30 marks the frames a 30 fps game
+ * would have (every 2nd at 60, 4th at 120), for counters meant per 30 Hz
+ * frame. */
+#define TIMING_STEP60 0x08EDA55Cu       /* the timing state's +0x10: 60 / fps (float) */
+static int g_fps30_on;                  /* GRAPHICS > FPS FIXES (defined below) */
+static uint32_t g_whole1 = 2, g_whole4 = 2;
+static double g_whole1_acc, g_whole4_acc, g_whole4_blk, g_is30_acc;
+static int g_whole4_n, g_is30 = 1;
+
+static void whole_steps(void) {
+    const double s = psp_read_f32(TIMING_STEP60);
+    if (!(s > 0 && s < 16)) return;
+    g_whole1_acc += s;
+    g_whole1 = (uint32_t)(g_whole1_acc + 1e-6);
+    g_whole1_acc -= g_whole1;
+    g_whole4_blk += s;
+    if (++g_whole4_n == 4) {
+        g_whole4_acc += g_whole4_blk / 4.0;
+        g_whole4 = (uint32_t)(g_whole4_acc + 1e-6);
+        g_whole4_acc -= g_whole4;
+        g_whole4_blk = 0;
+        g_whole4_n = 0;
+    }
+    g_is30_acc += s / 2.0;                       /* 30 / fps */
+    g_is30 = g_is30_acc >= 1.0 - 1e-6;
+    if (g_is30) g_is30_acc -= 1.0;
+}
+
+/* Obj_SetPeriod360 (0x08B47058): obj+564 = 360 / trunc(60 / fps) frames (6 s,
+ * counted down per frame by 0x08B46F08). Run with 60 / fps as 1.0 (no
+ * division by 0), then the period set from the real step: 360 / (60 / fps). */
+#define FN_SET_PERIOD360 0x08B47058u
+#define PERIOD_MARK      0x7FFFFFF5u
+static void hook_period360(void (*original)(void)) {
+    const uint32_t obj = psp_cpu.r[4];
+    const float s = psp_read_f32(TIMING_STEP60);
+    if (!g_fps30_on || !obj || (s >= 1.0f && s == (float)(int)s)) { original(); return; }
+    const uint32_t before = psp_read32(obj + 564);
+    psp_write32(obj + 564, PERIOD_MARK);
+    psp_write_f32(TIMING_STEP60, 1.0f);
+    original();
+    psp_write_f32(TIMING_STEP60, s);
+    if (psp_read32(obj + 564) != PERIOD_MARK) psp_write32(obj + 564, (uint32_t)(360.0f / s + 0.5f));
+    else psp_write32(obj + 564, before);
+}
+
+/* An enemy's frame counter (0x08A53FB4, update slot of ~80 classes): obj+492
+ * += 1 per frame, compared as a window (< 15, < 3, < obj+544). 15 frames were
+ * 0.5 s at 30, 0.25 s at 60, 0.125 s at 120; it now counts the frames a 30
+ * fps game would have only, so the windows keep their length. */
+#define FN_FRAME_WINDOW 0x08A53FB4u
+static void hook_frame_window(void (*original)(void)) {
+    const uint32_t obj = psp_cpu.r[4];
+    const uint32_t before = obj ? psp_read32(obj + 492) : 0;
+    original();
+    if (g_fps30_on && !g_is30 && obj && psp_read32(obj + 492) == before + 1) psp_write32(obj + 492, before);
+}
+
 /* After a frame at 60 / 120 fps: the ticks the next frame sees, as at 30 fps
  * (see the top): 2 once two ticks of frame time have passed, else 0.
  *
@@ -670,6 +739,7 @@ static void hook_frame(void (*original)(void)) {
     if (g_frame_end_us) adapt((double)(now - g_frame_end_us) / 1e6);
     g_frame_end_us = now;
     pace_ticks();
+    whole_steps();
     g_frame_no++;
     effect_step();
 }
@@ -691,6 +761,8 @@ void framerate_init(int fps) {
     psp_hook_set(FN_STEPPED_NEW, hook_stepped_new);
     psp_hook_set(FN_STEPPED_UPD, hook_stepped_update);
     psp_hook_set(FN_HUD_SHOW, hook_hud_show);
+    psp_hook_set(FN_SET_PERIOD360, hook_period360);
+    psp_hook_set(FN_FRAME_WINDOW, hook_frame_window);
     psp_hook_set(FN_SLOT_CALL, hook_slot_call);
     psp_hook_set(FN_FIO_REQUEST, hook_fio_request);
     psp_hook_set(FN_FIO_TAKE, hook_fio_take);
@@ -732,6 +804,7 @@ static uint32_t g_fps30_saved[6];
 
 void framerate_set_fps_fixes(int on) {
     g_fps30_on = on != 0;
+    psp_switch[3] = (uint8_t)g_fps30_on;   /* switches.txt 3: motion steps of 30/fps (the same at 30) */
     fprintf(stderr, "framerate: fps fixes %s\n", g_fps30_on ? "on (arrival checks at their 30 fps size)" : "off (the game's own)");
 }
 int framerate_fps_fixes(void) { return g_fps30_on; }
@@ -784,4 +857,26 @@ void psp_fps30_end(void) {
     if (!g_fps30_saved_ok) return;
     for (int k = 0; k < 6; k++) psp_write32(TIMING_STATE + 0x08u + 4u * (uint32_t)k, g_fps30_saved[k]);
     g_fps30_saved_ok = 0;
+}
+
+/* ## Loads the host gives (port/siteload.txt, allegrexrecomp --siteload)
+ *
+ * While FPS FIXES is on: the listed reads of 60 / fps get whole ticks of real
+ * frame time (see whole_steps), and the hazard clock's lower bound is 0 so it
+ * returns the 30 Hz step 30 / fps at any rate (0x08A8AF70 returned 1.0 below
+ * 60 / fps = 1: its clock ran 4x fast at 120). */
+float psp_site_read_f32(uint32_t site, uint32_t addr) {
+    if (g_fps30_on) switch (site) {
+    case 0x08A8AF74u: return 0.0f;
+    case 0x08D0884Cu: case 0x08D08A30u: return (float)g_whole4;
+    case 0x08A350ECu: return (float)g_whole1;
+    case 0x08A4C94Cu: return psp_read_f32(TIMING_STEP60);   /* roll: the real step (switch 3: no int conversion) */
+    default: break;
+    }
+    return psp_read_f32(addr);
+}
+
+uint32_t psp_site_read32(uint32_t site, uint32_t addr) {
+    (void)site;
+    return psp_read32(addr);
 }

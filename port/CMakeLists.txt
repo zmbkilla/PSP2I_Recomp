@@ -62,19 +62,8 @@ add_executable(psp2i
 target_include_directories(psp2i PRIVATE gen ${PSPRECOMP_DIR}/tools/allegrexrecomp)
 target_link_libraries(psp2i PRIVATE psprecomp)
 
-# Plugins (host/plugins.c, interface host/psp2i_plugin.h): the game functions a
-# plugin may hook are the hook points in hooks.txt, listed for it here.
-file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/hooks.txt PSP2I_HOOK_LINES REGEX "^0x[0-9A-Fa-f]+")
-set(PSP2I_HOOK_INC "")
-foreach(l ${PSP2I_HOOK_LINES})
-    string(REGEX MATCH "^0x[0-9A-Fa-f]+" a "${l}")
-    string(APPEND PSP2I_HOOK_INC "    ${a}u,
-")
-endforeach()
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/plugin_hooks.inc.new "${PSP2I_HOOK_INC}")
-configure_file(${CMAKE_CURRENT_BINARY_DIR}/plugin_hooks.inc.new ${CMAKE_CURRENT_BINARY_DIR}/plugin_hooks.inc COPYONLY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hooks.txt)
-target_include_directories(psp2i PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+# Plugins (host/plugins.c, interface host/psp2i_plugin.h): any game function can
+# be hooked (allegrexrecomp emit --hook-all, build_port.bat).
 if(CMAKE_DL_LIBS)
     target_link_libraries(psp2i PRIVATE ${CMAKE_DL_LIBS})
 endif()

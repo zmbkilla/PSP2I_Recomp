@@ -45,6 +45,10 @@
  *    frames_A (0.25 at 120 vs 30) frames, ~0.5 vblanks. The third press is
  *    write-traced for the frame-timed ones' writers. logs/press_audit_N.txt.
  *
+ * 4. The rate count (debug_run.bat ratecount, in a build generated with
+ *    allegrexrecomp emit --count count_sites.txt): runs per second of chosen
+ *    code sites at 120 and at 30 while the player plays; logs/rate_count_N.txt.
+ *
  * Development builds only (main.c leaves it out of the community build). */
 
 #include "rateaudit.h"
@@ -123,6 +127,7 @@ static phase g_ph[2];
 static int g_restore;                    /* the target to go back to */
 static int g_runs;
 static char g_status[96];
+static int g_rc_on;                      /* the rate count (debug_run.bat ratecount, PSP2I_RATECOUNT) */
 
 #define SETTLE_US 1500000u
 #define SNAP_GAP_US 1500000u
@@ -334,7 +339,7 @@ static int snap_step(int k, uint64_t now) {
 static int press_busy(void);
 
 void rateaudit_start(void) {
-    if (g_state != A_IDLE || press_busy()) return;
+    if (g_state != A_IDLE || press_busy() || g_rc_on) return;
     g_restore = framerate_target();
     if (g_restore == 30) framerate_set(120);              /* at 30: compare 120 with it */
     g_state = A_SETTLE_A;
@@ -563,7 +568,7 @@ static void press_report(double fr, double vr) {
 }
 
 void rateaudit_start_press(void) {
-    if (g_state != A_IDLE || g_pstate != P_IDLE) return;
+    if (g_state != A_IDLE || g_pstate != P_IDLE || g_rc_on) return;
     if (press_alloc() != 0) { press_free(); gamelog_note("[rate] press audit: out of memory"); return; }
     g_restore = framerate_target();
     if (g_restore == 30) framerate_set(120);
@@ -678,7 +683,198 @@ static void press_step(uint64_t now) {
     }
 }
 
-const char *rateaudit_status(void) { return g_state == A_IDLE && g_pstate == P_IDLE ? "" : g_status; }
+/* ---- the rate count (debug_run.bat ratecount; a build generated with emit --count) ----
+ *
+ * The game's code at count_sites.txt carries execution counters (mem.h
+ * psp_count_hit). While the player plays normally, the target switches
+ * between 120 and 30 fps every few seconds; each window settles first, then
+ * counts. A window at 120 and the one at 30 after it make a pair; a site
+ * counts in the pairs where it ran in both windows (the same scene at both
+ * rates). Its runs per second at 120 over those at 30, against the frame
+ * rates of the same windows: ~the frame-rate ratio = runs every frame, ~1 =
+ * runs on time (the game's 30 Hz tick, or an event). logs/rate_count_N.txt,
+ * rewritten after every pair. */
+
+#define RC_SETTLE_US  1000000u
+#define RC_WINDOW_US  5000000u
+#define RC_HI         120
+
+typedef struct { uint64_t hits[2], any[2]; double secs[2], frames[2]; uint32_t pairs; } rc_site;
+static int g_rc_phase;                   /* 0 = the window at 120, 1 = at 30 */
+static int g_rc_counting;                /* 0 = settling, 1 = counting */
+static int g_rc_spoiled;                 /* the target changed during this pair: not used */
+static uint64_t g_rc_t0, g_rc_flips0;
+static uint64_t *g_rc_start;             /* psp_count_n when the window started counting */
+static uint32_t *g_rc_win[2];            /* this pair's runs per site, per window */
+static double g_rc_wsecs[2], g_rc_wframes[2];
+static rc_site *g_rc;
+static int g_rc_pairs, g_rc_spoilt_pairs, g_rc_runs;
+static double g_rc_secs[2], g_rc_frames[2];
+static uint32_t g_rc_file[PSP_COUNT_MAX]; /* count_sites.txt, sorted as the recompiler numbered them */
+static char g_rc_group[PSP_COUNT_MAX][8];
+static int g_rc_nfile;
+
+static void rc_load_sites(void) {
+    char path[700];
+    snprintf(path, sizeof path, "%s/count_sites.txt", g_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) { gamelog_note("[rate] rate count: %s missing (the groups stay blank)", path); return; }
+    char line[256];
+    while (fgets(line, sizeof line, f) && g_rc_nfile < PSP_COUNT_MAX) {
+        unsigned long a = 0;
+        char grp[16] = "";
+        if (line[0] == '#' || sscanf(line, " %lx %15s", &a, grp) < 1) continue;
+        g_rc_file[g_rc_nfile] = (uint32_t)a;
+        snprintf(g_rc_group[g_rc_nfile], sizeof g_rc_group[0], "%s", grp);
+        g_rc_nfile++;
+    }
+    fclose(f);
+    /* the recompiler sorts and drops repeats: do the same so the numbers match */
+    for (int i = 1; i < g_rc_nfile; i++)
+        for (int j = i; j > 0 && g_rc_file[j - 1] > g_rc_file[j]; j--) {
+            uint32_t t = g_rc_file[j]; g_rc_file[j] = g_rc_file[j - 1]; g_rc_file[j - 1] = t;
+            char g[8]; memcpy(g, g_rc_group[j], 8); memcpy(g_rc_group[j], g_rc_group[j - 1], 8); memcpy(g_rc_group[j - 1], g, 8);
+        }
+    int m = 0;
+    for (int i = 0; i < g_rc_nfile; i++)
+        if (!m || g_rc_file[m - 1] != g_rc_file[i]) { g_rc_file[m] = g_rc_file[i]; memcpy(g_rc_group[m], g_rc_group[i], 8); m++; }
+    g_rc_nfile = m;
+}
+
+enum { RC_FRAME, RC_TIME, RC_MIXED, RC_FEW, RC_ONE, RC_NOTRUN, RC_CLOSE };
+static const char *const RC_NAME[] = { "PER-FRAME", "TIME", "MIXED", "FEW", "ONE-RATE", "NOT-RUN", "RATES-CLOSE" };
+
+static int rc_verdict(const rc_site *s, double *r, double *fr) {
+    *r = *fr = 0;
+    if (!s->any[0] && !s->any[1]) return RC_NOTRUN;
+    if (!s->pairs) return RC_ONE;
+    const double ra = s->hits[0] / s->secs[0], rb = s->hits[1] / s->secs[1];
+    *fr = (s->frames[0] / s->secs[0]) / (s->frames[1] / s->secs[1]);
+    *r = rb > 0 ? ra / rb : 0;
+    if (s->hits[0] < 8 || s->hits[1] < 8) return RC_FEW;
+    if (*fr < 1.6) return RC_CLOSE;
+    const double dframe = fabs(log(*r / *fr)), dtime = fabs(log(*r)), tol = log(1.35);
+    if (dframe < dtime && dframe < tol) return RC_FRAME;
+    if (dtime <= dframe && dtime < tol) return RC_TIME;
+    return RC_MIXED;
+}
+
+static void rc_report(void) {
+    char path[800];
+    char name[40];
+    snprintf(name, sizeof name, "rate_count_%d.txt", g_rc_runs);
+    log_path(path, sizeof path, g_dir, name);
+    FILE *f = fopen(path, "w");
+    if (!f) { gamelog_note("[rate] rate count: cannot write %s", path); return; }
+    const double fa = g_rc_secs[0] > 0 ? g_rc_frames[0] / g_rc_secs[0] : 0, fb = g_rc_secs[1] > 0 ? g_rc_frames[1] / g_rc_secs[1] : 0;
+    fprintf(f, "# rate count: %d pairs of a %.0f s window at %d fps and one at 30 (%d pairs not used: the frame rate was changed)\n",
+            g_rc_pairs, RC_WINDOW_US / 1e6, RC_HI, g_rc_spoilt_pairs);
+    fprintf(f, "# measured: %.1f fps over %.0f s at %d, %.1f fps over %.0f s at 30\n", fa, g_rc_secs[0], RC_HI, fb, g_rc_secs[1]);
+    fprintf(f, "# per site, over the pairs where it ran in both windows: runs/s at %d and at 30, their ratio, and the\n"
+               "# frame-rate ratio of the same windows. PER-FRAME: ratio ~ frame ratio; TIME: ratio ~1 (30 Hz tick or\n"
+               "# events); MIXED: between; FEW: under 8 runs on a side; ONE-RATE: ran only in windows at one rate;\n"
+               "# NOT-RUN: never ran (that part of the game was not played).\n\n", RC_HI);
+    static const char *const GROUPS[] = { "scaled", "chance", "tick", "motion", "mcall", "" };
+    int tot[8][7];
+    memset(tot, 0, sizeof tot);
+    const int n = g_rc_nfile;
+    for (int k = 0; k < n; k++) {
+        double r, fr;
+        const int v = rc_verdict(&g_rc[k], &r, &fr);
+        int g = 0;
+        while (GROUPS[g][0] && strcmp(GROUPS[g], g_rc_group[k])) g++;
+        tot[g][v]++;
+    }
+    fprintf(f, "%-8s", "group");
+    for (int v = 0; v < 7; v++) fprintf(f, " %11s", RC_NAME[v]);
+    fprintf(f, "\n");
+    for (int g = 0; g < 6; g++) {
+        fprintf(f, "%-8s", GROUPS[g][0] ? GROUPS[g] : "other");
+        for (int v = 0; v < 7; v++) fprintf(f, " %11d", tot[g][v]);
+        fprintf(f, "\n");
+    }
+    fprintf(f, "\n%-10s %-7s %-11s %6s %12s %12s %8s %8s %10s %10s\n", "site", "group", "verdict", "pairs", "runs/s hi",
+            "runs/s 30", "ratio", "fps rat", "all hi", "all 30");
+    for (int k = 0; k < n; k++) {
+        const rc_site *s = &g_rc[k];
+        double r, fr;
+        const int v = rc_verdict(s, &r, &fr);
+        if (v == RC_NOTRUN) continue;
+        fprintf(f, "0x%08X %-7s %-11s %6u %12.2f %12.2f %8.2f %8.2f %10llu %10llu\n", g_rc_file[k], g_rc_group[k], RC_NAME[v],
+                s->pairs, s->pairs ? s->hits[0] / s->secs[0] : 0.0, s->pairs ? s->hits[1] / s->secs[1] : 0.0, r, fr,
+                (unsigned long long)s->any[0], (unsigned long long)s->any[1]);
+    }
+    fclose(f);
+}
+
+static void rc_window_begin(uint64_t now) {
+    memcpy(g_rc_start, psp_count_n, sizeof psp_count_n);
+    g_rc_flips0 = psp_display_flips();
+    g_rc_t0 = now;
+    g_rc_counting = 1;
+}
+
+static void rc_window_end(uint64_t now) {
+    const int p = g_rc_phase;
+    g_rc_wsecs[p] = (double)(now - g_rc_t0) / 1e6;
+    g_rc_wframes[p] = (double)(psp_display_flips() - g_rc_flips0);
+    if (framerate_target() != (p ? 30 : RC_HI)) g_rc_spoiled = 1;
+    for (int k = 0; k < g_rc_nfile; k++) {
+        const uint64_t d = psp_count_n[k] - g_rc_start[k];
+        g_rc_win[p][k] = d > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)d;
+        g_rc[k].any[p] += d;
+    }
+    if (p == 1) {                                     /* a pair is complete */
+        if (g_rc_spoiled) g_rc_spoilt_pairs++;
+        else {
+            g_rc_pairs++;
+            for (int q = 0; q < 2; q++) { g_rc_secs[q] += g_rc_wsecs[q]; g_rc_frames[q] += g_rc_wframes[q]; }
+            for (int k = 0; k < g_rc_nfile; k++) {
+                if (!g_rc_win[0][k] || !g_rc_win[1][k]) continue;
+                rc_site *s = &g_rc[k];
+                for (int q = 0; q < 2; q++) { s->hits[q] += g_rc_win[q][k]; s->secs[q] += g_rc_wsecs[q]; s->frames[q] += g_rc_wframes[q]; }
+                s->pairs++;
+            }
+        }
+        g_rc_spoiled = 0;
+        rc_report();
+    }
+    g_rc_phase ^= 1;
+    g_rc_counting = 0;
+    g_rc_t0 = now;
+    framerate_set(g_rc_phase ? 30 : RC_HI);
+}
+
+static void rc_step(uint64_t now) {
+    if (!g_rc_counting) {
+        snprintf(g_status, sizeof g_status, "RATE COUNT: %d FPS, SETTLING (PAIRS %d) - PLAY NORMALLY", g_rc_phase ? 30 : RC_HI, g_rc_pairs);
+        if (now - g_rc_t0 >= RC_SETTLE_US) rc_window_begin(now);
+        return;
+    }
+    snprintf(g_status, sizeof g_status, "RATE COUNT: %d FPS (PAIRS %d) - PLAY NORMALLY", g_rc_phase ? 30 : RC_HI, g_rc_pairs);
+    if (now - g_rc_t0 >= RC_WINDOW_US) rc_window_end(now);
+}
+
+static void rc_init(void) {
+    if (!getenv("PSP2I_RATECOUNT")) return;
+    rc_load_sites();
+    if (!g_rc_nfile) { gamelog_note("[rate] rate count: no sites (count_sites.txt) -- off"); return; }
+    g_rc_start = (uint64_t *)calloc(PSP_COUNT_MAX, sizeof *g_rc_start);
+    g_rc_win[0] = (uint32_t *)calloc(PSP_COUNT_MAX, sizeof *g_rc_win[0]);
+    g_rc_win[1] = (uint32_t *)calloc(PSP_COUNT_MAX, sizeof *g_rc_win[1]);
+    g_rc = (rc_site *)calloc(PSP_COUNT_MAX, sizeof *g_rc);
+    if (!g_rc_start || !g_rc_win[0] || !g_rc_win[1] || !g_rc) { gamelog_note("[rate] rate count: out of memory -- off"); return; }
+    char path[800];
+    g_rc_runs = next_log(path, sizeof path, "rate_count");
+    g_rc_on = 1;
+    g_rc_phase = 0;
+    g_rc_counting = 0;
+    g_rc_t0 = 0;                                      /* set at the first vblank */
+    gamelog_note("[rate] rate count on: %d sites, %d fps / 30 fps windows of %.0f s; report %s", g_rc_nfile, RC_HI,
+                 RC_WINDOW_US / 1e6, path);
+}
+
+const char *rateaudit_status(void) { return g_state == A_IDLE && g_pstate == P_IDLE && !g_rc_on ? "" : g_status; }
 
 void rateaudit_vblank(void) {
     const uint64_t now = psp_sched_now_us();
@@ -705,6 +901,11 @@ void rateaudit_vblank(void) {
             last_late = framerate_late_frames();
             for (int i = 0; i < g_nsites; i++) last_n[i] = g_site[i].n;
         }
+    }
+    if (g_rc_on) {
+        if (!g_rc_t0) { g_rc_t0 = now; framerate_set(RC_HI); }
+        rc_step(now);
+        return;
     }
     press_step(now);
     switch (g_state) {
@@ -753,4 +954,5 @@ void rateaudit_vblank(void) {
 void rateaudit_init(const char *exe_dir) {
     snprintf(g_dir, sizeof g_dir, "%s", exe_dir);
     psp_display_set_vblank_use_hook(vblank_use);
+    rc_init();
 }

@@ -31,3 +31,16 @@
 # far bigger than the game's (Revised's Feldspar, ~24000 pieces) reaches it. On:
 # pieces of up to 1024 vertices (coarser culling, ~30x fewer entries).
 2 0x08A8287C 0x28A30400   # slti $v1, $a1, 33 -> slti $v1, $a1, 1024
+
+# ---- 3: FPS FIXES (GRAPHICS > FPS FIXES; framerate.c sets it with the menu switch) ----
+# Motion_StepOne / Motion_StepOne2 (motion player vtable 0x08E39790 slots +0x44 / +0xCC) advance an
+# animation by a constant 1.0 per call, once per frame: twice as fast at 60. The alternative passes
+# the game's 30/fps (timing block 0x08EDA564: 1.0 at 30, 0.5 at 60) instead.
+3 0x08A7DE10 0x3C0308EE   # lui $v1, 0x08E0 -> lui $v1, 0x08EE
+3 0x08A7DE1C 0xC46CA564   # lwc1 $f12, 1.0 -> lwc1 $f12, -23196($v1) (30/fps)
+3 0x08A7F4DC 0x3C0308EE   # the same in Motion_StepOne2
+3 0x08A7F4E8 0xC46CA564
+# Char_MoveByTicks (roll / step): pos += speed * ticks moved only on the frames that got ticks (2 every 4th
+# frame at 120: 30 Hz jumps). With the site load (port/siteload.txt) giving 60/fps as a float, the
+# int-to-float conversion becomes a copy: the same distance, every frame.
+3 0x08A4C958 0x46000046   # cvt.s.w $f1, $f0 -> mov.s $f1, $f0

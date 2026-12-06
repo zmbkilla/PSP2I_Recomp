@@ -112,7 +112,7 @@
 
 /* Which build this is: the first line of the console log (a new name for each
  * build handed over for testing). */
-#define PSP2I_BUILD_NAME "2026-12-03a (WebAssembly plugins; 60 / 120 EXPERIMENTAL native; INTERPOLATION option: 60 from 30, 120 from 60)"
+#define PSP2I_BUILD_NAME "2026-12-06d (120 fixes + smooth roll movement)"
 #define USER_PARTITION_TOP 0x0A000000u
 #define SCREEN_W 480
 #define SCREEN_H 272

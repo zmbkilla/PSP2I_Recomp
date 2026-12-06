@@ -40,17 +40,11 @@
 #  include <dlfcn.h>
 #endif
 
-/* The game functions with a hook point: port/hooks.txt, read at configure
- * time into plugin_hooks.inc (CMakeLists.txt). */
-static const uint32_t HOOKABLE[] = {
-#include "plugin_hooks.inc"
-    0u
-};
-
-/* Any number of plugins, each with any number of registrations. Only the
- * slots are fixed: one C function each (below), 64 overridden NIDs and 64
- * hooked game functions in all, however many plugins share them. */
-#define MAX_SLOTS     64              /* overridden NIDs / hooked addresses, each */
+/* Any number of plugins, each with any number of registrations. Game
+ * function hooks have no limit (one handler, hk_any, finds its chain by the
+ * hooked address); firmware overrides have fixed slots, one C function each
+ * (below): 64 overridden NIDs in all, however many plugins share them. */
+#define MAX_SLOTS     64              /* overridden NIDs */
 
 /* A growing array: *p with *cap entries of `size`, room for one more. */
 static int grow(void **p, int *cap, int n, size_t size) {
@@ -89,8 +83,10 @@ typedef struct { int kind; uint32_t target; void *fn; void *user; } pending_t;
 
 static plugin_t *g_plug;
 static int       g_nplug, g_cplug;
-static slot_t    g_fw[MAX_SLOTS], g_hk[MAX_SLOTS];
-static int       g_nfw, g_nhk;
+static slot_t    g_fw[MAX_SLOTS];
+static int       g_nfw;
+static slot_t  **g_hk;                /* hooked game functions, any number */
+static int       g_nhk, g_chk;
 static event_t  *g_frame, *g_exit;
 static int       g_nframe, g_cframe, g_nexit, g_cexit;
 static pending_t *g_pend;
@@ -139,10 +135,9 @@ static int api_write_bytes(uint32_t a, const void *src, uint32_t n) {
     return 0;
 }
 
-static int api_is_hookable(uint32_t addr) {
-    for (size_t i = 0; HOOKABLE[i]; i++) if (HOOKABLE[i] == addr) return 1;
-    return 0;
-}
+/* Every game function has a hook point (allegrexrecomp emit --hook-all)
+ * but tail-call cycle members. */
+static int api_is_hookable(uint32_t addr) { return psp_hook_hookable(addr); }
 
 static int pend(int kind, uint32_t target, void *fn, void *user) {
     if (!g_in_init || !fn || !grow((void **)&g_pend, &g_cpend, g_npend, sizeof *g_pend)) return -1;
@@ -154,7 +149,7 @@ static int pend(int kind, uint32_t target, void *fn, void *user) {
 static int api_override_firmware(uint32_t nid, psp2i_hook_fn fn, void *user) { return pend(P_FIRMWARE, nid, (void *)fn, user); }
 static int api_hook_function(uint32_t addr, psp2i_hook_fn fn, void *user) {
     if (!api_is_hookable(addr)) {
-        api_log("0x%08X has no hook point (not in hooks.txt); not hooked", addr);
+        api_log("0x%08X has no hook point (not a function start, or in a tail-call cycle); not hooked", addr);
         return -1;
     }
     return pend(P_HOOK, addr, (void *)fn, user);
@@ -214,8 +209,42 @@ static void fw_run(int k) {
     if (d >= 0) run_link(s, d, s->target, fw_next, NULL);
     else fw_base(s);
 }
-static void hk_run(int k, void (*orig)(void)) {
-    slot_t *s = &g_hk[k];
+
+/* Hooked game functions by address: open addressing, rebuilt as it grows. */
+static int *g_hk_map;                 /* index + 1 into g_hk; 0 = empty */
+static uint32_t g_hk_mask;
+
+static uint32_t hk_hash(uint32_t a) { return ((a >> 2) * 2654435761u) & g_hk_mask; }
+
+static slot_t *hk_slot(uint32_t addr) {
+    if (!g_hk_map) return NULL;
+    for (uint32_t i = hk_hash(addr);; i = (i + 1) & g_hk_mask) {
+        const int k = g_hk_map[i];
+        if (!k) return NULL;
+        if (g_hk[k - 1]->target == addr) return g_hk[k - 1];
+    }
+}
+
+static int hk_map_rebuild(void) {
+    uint32_t size = 64;
+    while (size < (uint32_t)g_nhk * 2 + 2) size *= 2;
+    int *m = (int *)calloc(size, sizeof *m);
+    if (!m) return 0;
+    free(g_hk_map);
+    g_hk_map = m;
+    g_hk_mask = size - 1;
+    for (int k = 0; k < g_nhk; k++) {
+        uint32_t i = hk_hash(g_hk[k]->target);
+        while (m[i]) i = (i + 1) & g_hk_mask;
+        m[i] = k + 1;
+    }
+    return 1;
+}
+
+/* The one handler of every hooked game function: psp_hook_addr names it. */
+static void hk_any(void (*orig)(void)) {
+    slot_t *s = hk_slot(psp_hook_addr);
+    if (!s) { orig(); return; }
     const int d = next_on(s, s->nlink);
     if (d >= 0) run_link(s, d, s->target, hk_next, orig);
     else hk_base(s, orig);
@@ -223,18 +252,14 @@ static void hk_run(int k, void (*orig)(void)) {
 
 /* One fixed function per slot (the toolkit's handlers take no context). */
 #define FW(n) static void fw_##n(void) { fw_run(n); }
-#define HK(n) static void hk_##n(void (*o)(void)) { hk_run(n, o); }
 #define EACH(X) \
     X(0)  X(1)  X(2)  X(3)  X(4)  X(5)  X(6)  X(7)  X(8)  X(9)  X(10) X(11) X(12) X(13) X(14) X(15) \
     X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31) \
     X(32) X(33) X(34) X(35) X(36) X(37) X(38) X(39) X(40) X(41) X(42) X(43) X(44) X(45) X(46) X(47) \
     X(48) X(49) X(50) X(51) X(52) X(53) X(54) X(55) X(56) X(57) X(58) X(59) X(60) X(61) X(62) X(63)
 EACH(FW)
-EACH(HK)
 #define FW_PTR(n) fw_##n,
-#define HK_PTR(n) hk_##n,
 static const psp_hle_fn  FW_SLOT[MAX_SLOTS] = { EACH(FW_PTR) };
-static const psp_hook_fn HK_SLOT[MAX_SLOTS] = { EACH(HK_PTR) };
 
 static void fw_install(int k) {
     slot_t *s = &g_fw[k];
@@ -242,23 +267,41 @@ static void fw_install(int k) {
     if (!s->prev_fw) psp_hle_register_unnamed(s->target, "plugin", FW_SLOT[k]);
 }
 
-static int add_link(slot_t *tab, int *n, int is_fw, uint32_t target, psp2i_hook_fn fn, void *user, int plugin) {
-    int k = 0;
-    while (k < *n && tab[k].target != target) k++;
-    if (k == *n) {
-        if (*n >= MAX_SLOTS) return -1;
-        memset(&tab[k], 0, sizeof tab[k]);
-        tab[k].target = target;
-        (*n)++;
-        if (is_fw) fw_install(k);
-        else { tab[k].prev_hook = psp_hook_find(target); psp_hook_set(target, HK_SLOT[k]); }
-    }
-    if (!grow((void **)&tab[k].link, &tab[k].clink, tab[k].nlink, sizeof *tab[k].link)) return -1;
-    tab[k].link[tab[k].nlink].fn = fn;
-    tab[k].link[tab[k].nlink].user = user;
-    tab[k].link[tab[k].nlink].plugin = plugin;
-    tab[k].nlink++;
+static int push_link(slot_t *s, psp2i_hook_fn fn, void *user, int plugin) {
+    if (!grow((void **)&s->link, &s->clink, s->nlink, sizeof *s->link)) return -1;
+    s->link[s->nlink].fn = fn;
+    s->link[s->nlink].user = user;
+    s->link[s->nlink].plugin = plugin;
+    s->nlink++;
     return 0;
+}
+
+static int add_fw_link(uint32_t nid, psp2i_hook_fn fn, void *user, int plugin) {
+    int k = 0;
+    while (k < g_nfw && g_fw[k].target != nid) k++;
+    if (k == g_nfw) {
+        if (g_nfw >= MAX_SLOTS) return -1;
+        memset(&g_fw[k], 0, sizeof g_fw[k]);
+        g_fw[k].target = nid;
+        g_nfw++;
+        fw_install(k);
+    }
+    return push_link(&g_fw[k], fn, user, plugin);
+}
+
+static int add_hook_link(uint32_t addr, psp2i_hook_fn fn, void *user, int plugin) {
+    slot_t *s = hk_slot(addr);
+    if (!s) {
+        if (!grow((void **)&g_hk, &g_chk, g_nhk, sizeof *g_hk)) return -1;
+        s = (slot_t *)calloc(1, sizeof *s);
+        if (!s) return -1;
+        s->target = addr;
+        g_hk[g_nhk++] = s;
+        if (!hk_map_rebuild()) { free(s); g_nhk--; return -1; }
+        s->prev_hook = psp_hook_find(addr);       /* the port's own hook, if any */
+        psp_hook_set(addr, hk_any);
+    }
+    return push_link(s, fn, user, plugin);
 }
 
 static void commit(int plugin) {
@@ -267,11 +310,11 @@ static void commit(int plugin) {
         const pending_t *p = &g_pend[i];
         switch (p->kind) {
         case P_FIRMWARE:
-            if (add_link(g_fw, &g_nfw, 1, p->target, (psp2i_hook_fn)p->fn, p->user, plugin) == 0) nf++;
+            if (add_fw_link(p->target, (psp2i_hook_fn)p->fn, p->user, plugin) == 0) nf++;
             else api_log("firmware 0x%08X: no room, not overridden", p->target);
             break;
         case P_HOOK:
-            if (add_link(g_hk, &g_nhk, 0, p->target, (psp2i_hook_fn)p->fn, p->user, plugin) == 0) nh++;
+            if (add_hook_link(p->target, (psp2i_hook_fn)p->fn, p->user, plugin) == 0) nh++;
             else api_log("0x%08X: no room, not hooked", p->target);
             break;
         case P_FRAME:
