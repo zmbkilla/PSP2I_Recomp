@@ -65,7 +65,7 @@ typedef struct wplug {
     uint8_t *file;
     wasm_module_t mod;
     wasm_module_inst_t inst;
-    wasm_function_inst_t f_init, f_hook, f_event;
+    wasm_function_inst_t f_init, f_hook, f_event, f_event3;
     wctx_t **ctx;
     int nctx;
     wcall_t *calls;
@@ -262,6 +262,20 @@ static void tramp_event(void *user) {
     enter(r->w, r->w->f_event, 2, argv);
 }
 
+/* Callbacks with values: psp2i_wasm_event3(fn, user, kind, a, b, c). */
+static void tramp_int(int value, void *user) {
+    wrec_t *r = (wrec_t *)user;
+    if (r->w->dead) return;
+    uint32_t argv[6] = { r->fn, r->user, 0, (uint32_t)value, 0, 0 };
+    enter(r->w, r->w->f_event3, 6, argv);
+}
+static void tramp_write(uint32_t addr, uint32_t width, uint32_t value, void *user) {
+    wrec_t *r = (wrec_t *)user;
+    if (r->w->dead) return;
+    uint32_t argv[6] = { r->fn, r->user, 1, addr, width, value };
+    enter(r->w, r->w->f_event3, 6, argv);
+}
+
 static wrec_t *rec_new(wplug_t *w, uint32_t fn, uint32_t user) {
     wrec_t **g = (wrec_t **)realloc(w->recs, (size_t)(w->nrecs + 1) * sizeof *g);
     if (!g) return NULL;
@@ -375,6 +389,52 @@ static void n_call_original(wasm_exec_env_t e, uint32_t handle) {
     back(w, &a);
 }
 
+static int has(const wplug_t *w, size_t off) { return w->api->size >= off + sizeof(void *); }
+#define HAS(w, m) has(w, offsetof(psp2i_api, m))
+
+static uint64_t n_vblank_count(wasm_exec_env_t e) { wplug_t *w = W(e); return HAS(w, vblank_count) ? w->api->vblank_count() : 0; }
+static uint32_t n_guest_alloc(wasm_exec_env_t e, uint32_t n) { wplug_t *w = W(e); return HAS(w, guest_alloc) ? w->api->guest_alloc(n) : 0; }
+static void n_guest_free(wasm_exec_env_t e, uint32_t a) { wplug_t *w = W(e); if (HAS(w, guest_free)) w->api->guest_free(a); }
+static int32_t n_ask(wasm_exec_env_t e, const char *t, const char *o1, const char *d1, const char *o2, const char *d2,
+                     uint32_t fn, uint32_t user) {
+    wplug_t *w = W(e);
+    wrec_t *r = w->dead || !HAS(w, ask) ? NULL : rec_new(w, fn, user);
+    return r ? w->api->ask(t, o1, d1, o2, d2, tramp_int, r) : -1;
+}
+static void n_overlay_text(wasm_exec_env_t e, int32_t line, const char *text, uint32_t rgb) {
+    wplug_t *w = W(e);
+    if (HAS(w, overlay_text)) w->api->overlay_text(line, text, rgb);
+}
+/* (pressed 1: the pressed bits; asked right after the held ones, so both come from one read) */
+static uint32_t n_buttons(wasm_exec_env_t e, int32_t pressed) {
+    wplug_t *w = W(e);
+    static uint32_t last_pressed;
+    if (!HAS(w, buttons)) return 0;
+    if (pressed) return last_pressed;
+    return w->api->buttons(&last_pressed);
+}
+static int32_t n_setting(wasm_exec_env_t e, const char *key, char *out, uint32_t cap) {
+    wplug_t *w = W(e);
+    return HAS(w, setting) ? w->api->setting(key, out, cap) : -1;
+}
+static int32_t n_set_switch(wasm_exec_env_t e, int32_t id, int32_t on) { wplug_t *w = W(e); return HAS(w, set_switch) ? w->api->set_switch(id, on) : -1; }
+static int32_t n_get_switch(wasm_exec_env_t e, int32_t id) { wplug_t *w = W(e); return HAS(w, get_switch) ? w->api->get_switch(id) : 0; }
+static int32_t n_host_option(wasm_exec_env_t e, const char *name, int32_t v) { wplug_t *w = W(e); return HAS(w, host_option) ? w->api->host_option(name, v) : -1; }
+static int32_t n_content_pack(wasm_exec_env_t e, const char *dir, int32_t on) { wplug_t *w = W(e); return HAS(w, content_pack) ? w->api->content_pack(dir, on) : -1; }
+static int32_t n_content_owns(wasm_exec_env_t e, uint32_t obj) { wplug_t *w = W(e); return HAS(w, content_owns) ? w->api->content_owns(obj) : 0; }
+static int32_t n_on_enable(wasm_exec_env_t e, uint32_t fn, uint32_t user) {
+    wplug_t *w = W(e);
+    wrec_t *r = w->dead || !HAS(w, on_enable) ? NULL : rec_new(w, fn, user);
+    return r ? w->api->on_enable(tramp_int, r) : -1;
+}
+static int32_t n_trace_writes(wasm_exec_env_t e, uint32_t fn, uint32_t user) {
+    wplug_t *w = W(e);
+    if (!HAS(w, trace_writes)) return -1;
+    if (!fn) return w->api->trace_writes(NULL, NULL);
+    wrec_t *r = w->dead ? NULL : rec_new(w, fn, user);
+    return r ? w->api->trace_writes(tramp_write, r) : -1;
+}
+
 #define SYM(name, sig) { #name, (void *)n_##name, sig, NULL }
 static NativeSymbol g_syms[] = {
     SYM(api_version, "()i"),
@@ -389,6 +449,11 @@ static NativeSymbol g_syms[] = {
     SYM(call_guest, "(iiii)i"),
     SYM(on_frame, "(ii)i"), SYM(on_exit, "(ii)i"),
     SYM(call_original, "(i)"),
+    SYM(vblank_count, "()I"), SYM(guest_alloc, "(i)i"), SYM(guest_free, "(i)"),
+    SYM(ask, "($$$$$ii)i"), SYM(overlay_text, "(i$i)"), SYM(buttons, "(i)i"),
+    SYM(setting, "($*~)i"), SYM(set_switch, "(ii)i"), SYM(get_switch, "(i)i"),
+    SYM(host_option, "($i)i"), SYM(content_pack, "($i)i"), SYM(content_owns, "(i)i"),
+    SYM(on_enable, "(ii)i"), SYM(trace_writes, "(ii)i"),
 };
 
 /* ---- loading ---- */
@@ -473,6 +538,7 @@ int plugins_wasm_init(const char *path, const psp2i_api *api, psp2i_plugin_info 
     w->f_init = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_init");
     w->f_hook = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_hook");
     w->f_event = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_event");
+    w->f_event3 = wasm_runtime_lookup_function(w->inst, "psp2i_wasm_event3");   /* NULL in older plugins */
     if (!w->f_init || !w->f_hook || !w->f_event) {
         api->log("has no psp2i_wasm_init / _hook / _event (not built with psp2i_plugin.h?)");
         plugins_wasm_free(w);

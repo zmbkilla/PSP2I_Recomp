@@ -61,6 +61,18 @@ struct psp2i_call {
 
 typedef void (*psp2i_hook_fn)(psp2i_call *call, void *user);
 typedef void (*psp2i_event_fn)(void *user);
+/* ask: the answer (1 / 2 the option, 0 backed out). on_enable: 1 on, 0 off. */
+typedef void (*psp2i_int_fn)(int value, void *user);
+/* trace_writes: one guest store (width 1, 2 or 4 bytes). */
+typedef void (*psp2i_write_fn)(uint32_t addr, uint32_t width, uint32_t value, void *user);
+
+/* Buttons (api->buttons): the menu's view of the pad / keyboard. */
+#define PSP2I_BTN_UP      (1u << 0)
+#define PSP2I_BTN_DOWN    (1u << 1)
+#define PSP2I_BTN_LEFT    (1u << 2)
+#define PSP2I_BTN_RIGHT   (1u << 3)
+#define PSP2I_BTN_CONFIRM (1u << 4)       /* Circle / Enter */
+#define PSP2I_BTN_BACK    (1u << 5)       /* Cross / Escape */
 
 typedef struct psp2i_api {
     uint32_t    version;              /* PSP2I_PLUGIN_API_VERSION of the game */
@@ -118,6 +130,66 @@ typedef struct psp2i_api {
      * not mapped (nothing copied). */
     int      (*read_bytes)(uint32_t addr, void *dst, uint32_t len);
     int      (*write_bytes)(uint32_t addr, const void *src, uint32_t len);
+
+    /* ---- added later still (check PSP2I_API_HAS before use) ---- */
+
+    /* Vblanks since the game started (60 a second). */
+    uint64_t (*vblank_count)(void);
+    /* Game memory of the plugin's own (the firmware's allocator): the
+     * address, 0 = none. Lives until guest_free or the game closes. */
+    uint32_t (*guest_alloc)(uint32_t size);
+    void     (*guest_free)(uint32_t addr);
+
+    /* A two-option question in the game window (the port's own prompt).
+     * fn(answer, user) is called on the game thread once answered: 1 or 2
+     * the option, 0 backed out. desc1 / desc2 are the options' second lines
+     * (NULL: none). The strings are copied. 0 = shown when the screen is
+     * free, -1 = this plugin's earlier question is still open. */
+    int      (*ask)(const char *title, const char *opt1, const char *desc1, const char *opt2, const char *desc2,
+                    psp2i_int_fn fn, void *user);
+    /* A line of text over the game, centred near the bottom, while no menu
+     * or prompt is open. Each plugin has 4 lines (line 0..3, bottom first);
+     * NULL or "" clears one. rgb: 0xRRGGBB. Copied. */
+    void     (*overlay_text)(int line, const char *text, uint32_t rgb);
+    /* PSP2I_BTN_* held now; *pressed (may be NULL): pressed since this
+     * plugin's previous buttons() call. Game input is unaffected. */
+    uint32_t (*buttons)(uint32_t *pressed);
+
+    /* This plugin's settings: plugins/<file name without extension>.ini,
+     * lines "key=value" ('#' or ';' starts a comment). Copies the value to
+     * out (cap bytes, cut short if longer) and returns its length; -1 = not
+     * set. Read once at start; the file is the user's to edit. */
+    int      (*setting)(const char *key, char *out, uint32_t cap);
+
+    /* The port's run-time instruction alternatives (allegrexrecomp
+     * --switches, port/switches.txt), by id: set_switch 0 / -1 unknown id. */
+    int      (*set_switch)(int id, int on);
+    int      (*get_switch)(int id);
+
+    /* Port behaviours a plugin may change, by name; returns 0, or -1 for a
+     * name this game does not know. Held while the plugin is on. Names:
+     *   "adhoc.auto_host"  1: hosting an ad hoc room skips the port's join
+     *                      prompt (the usual port, no question). */
+    int      (*host_option)(const char *name, int value);
+
+    /* Content packs: while on, models (and maps, with their collision) in
+     * <game_dir>/<dir>/<group>/<name>.glb replace the game's as they load,
+     * even with LOAD MODELS off; off drops the textures they brought. Any
+     * number of plugins may each have packs (8 on at once). 0 done, -1 bad
+     * folder / too many. content_owns: 1 when obj (a game model object) came
+     * from a pack. */
+    int      (*content_pack)(const char *dir, int on);
+    int      (*content_owns)(uint32_t obj);
+
+    /* fn(on, user) when the plugin is switched on or off (PLUGINS menu, or
+     * an ad hoc host without it): undo what should not outlive "off" there
+     * (packs, switches, overlay lines are already dropped by the game).
+     * Only from psp2i_plugin_init. */
+    int      (*on_enable)(psp2i_int_fn fn, void *user);
+
+    /* Debugging: fn sees every guest store from now on (slow); NULL stops.
+     * One plugin at a time: -1 when another has it. */
+    int      (*trace_writes)(psp2i_write_fn fn, void *user);
 } psp2i_api;
 
 /* api has member m (a plugin built against a newer header, run by an older game). */
@@ -177,6 +249,21 @@ PSP2I_IMPORT_("call_guest")  uint32_t psp2i__call_guest(uint32_t func, uint32_t 
 PSP2I_IMPORT_("on_frame")    int32_t  psp2i__on_frame(uint32_t fn, uint32_t user);
 PSP2I_IMPORT_("on_exit")     int32_t  psp2i__on_exit(uint32_t fn, uint32_t user);
 PSP2I_IMPORT_("call_original") void   psp2i__call_original(uint32_t handle);
+PSP2I_IMPORT_("vblank_count") uint64_t psp2i__vblank_count(void);
+PSP2I_IMPORT_("guest_alloc") uint32_t psp2i__guest_alloc(uint32_t size);
+PSP2I_IMPORT_("guest_free")  void     psp2i__guest_free(uint32_t addr);
+PSP2I_IMPORT_("ask")         int32_t  psp2i__ask(const char *t, const char *o1, const char *d1, const char *o2, const char *d2,
+                                                 uint32_t fn, uint32_t user);
+PSP2I_IMPORT_("overlay_text") void    psp2i__overlay_text(int32_t line, const char *text, uint32_t rgb);
+PSP2I_IMPORT_("buttons")     uint32_t psp2i__buttons(int32_t pressed);
+PSP2I_IMPORT_("setting")     int32_t  psp2i__setting(const char *key, char *out, uint32_t cap);
+PSP2I_IMPORT_("set_switch")  int32_t  psp2i__set_switch(int32_t id, int32_t on);
+PSP2I_IMPORT_("get_switch")  int32_t  psp2i__get_switch(int32_t id);
+PSP2I_IMPORT_("host_option") int32_t  psp2i__host_option(const char *name, int32_t value);
+PSP2I_IMPORT_("content_pack") int32_t psp2i__content_pack(const char *dir, int32_t on);
+PSP2I_IMPORT_("content_owns") int32_t psp2i__content_owns(uint32_t obj);
+PSP2I_IMPORT_("on_enable")   int32_t  psp2i__on_enable(uint32_t fn, uint32_t user);
+PSP2I_IMPORT_("trace_writes") int32_t psp2i__trace_writes(uint32_t fn, uint32_t user);
 
 PSP2I_WEAK_ void psp2i__w_log(const char *fmt, ...) {
     char line[1024];
@@ -212,6 +299,25 @@ PSP2I_WEAK_ uint32_t psp2i__w_call_guest(uint32_t f, uint32_t a0, uint32_t a1, u
 PSP2I_WEAK_ int psp2i__w_on_frame(psp2i_event_fn fn, void *user) { return psp2i__on_frame((uint32_t)(uintptr_t)fn, (uint32_t)(uintptr_t)user); }
 PSP2I_WEAK_ int psp2i__w_on_exit(psp2i_event_fn fn, void *user)  { return psp2i__on_exit((uint32_t)(uintptr_t)fn, (uint32_t)(uintptr_t)user); }
 PSP2I_WEAK_ void psp2i__w_original(psp2i_call *call) { psp2i__call_original((uint32_t)(uintptr_t)call->priv[0]); }
+PSP2I_WEAK_ uint64_t psp2i__w_vblank_count(void) { return psp2i__vblank_count(); }
+PSP2I_WEAK_ uint32_t psp2i__w_guest_alloc(uint32_t n) { return psp2i__guest_alloc(n); }
+PSP2I_WEAK_ void psp2i__w_guest_free(uint32_t a) { psp2i__guest_free(a); }
+PSP2I_WEAK_ int psp2i__w_ask(const char *t, const char *o1, const char *d1, const char *o2, const char *d2, psp2i_int_fn fn, void *user) {
+    return psp2i__ask(t, o1, d1 ? d1 : "", o2, d2 ? d2 : "", (uint32_t)(uintptr_t)fn, (uint32_t)(uintptr_t)user);
+}
+PSP2I_WEAK_ void psp2i__w_overlay_text(int line, const char *text, uint32_t rgb) { psp2i__overlay_text(line, text ? text : "", rgb); }
+PSP2I_WEAK_ uint32_t psp2i__w_buttons(uint32_t *pressed) {
+    if (pressed) *pressed = psp2i__buttons(1);
+    return psp2i__buttons(0);
+}
+PSP2I_WEAK_ int psp2i__w_setting(const char *key, char *out, uint32_t cap) { return psp2i__setting(key, out, cap); }
+PSP2I_WEAK_ int psp2i__w_set_switch(int id, int on) { return psp2i__set_switch(id, on); }
+PSP2I_WEAK_ int psp2i__w_get_switch(int id) { return psp2i__get_switch(id); }
+PSP2I_WEAK_ int psp2i__w_host_option(const char *name, int value) { return psp2i__host_option(name, value); }
+PSP2I_WEAK_ int psp2i__w_content_pack(const char *dir, int on) { return psp2i__content_pack(dir, on); }
+PSP2I_WEAK_ int psp2i__w_content_owns(uint32_t obj) { return psp2i__content_owns(obj); }
+PSP2I_WEAK_ int psp2i__w_on_enable(psp2i_int_fn fn, void *user) { return psp2i__on_enable((uint32_t)(uintptr_t)fn, (uint32_t)(uintptr_t)user); }
+PSP2I_WEAK_ int psp2i__w_trace_writes(psp2i_write_fn fn, void *user) { return psp2i__trace_writes((uint32_t)(uintptr_t)fn, (uint32_t)(uintptr_t)user); }
 
 /* The game's strings, fetched once: build, game folder, plugins folder, memory stick. */
 PSP2I_WEAK_ const char *psp2i__w_string(uint32_t which) {
@@ -241,6 +347,15 @@ PSP2I_EXPORT_("psp2i_wasm_init") int32_t psp2i__wasm_init(void) {
     api.call_guest = psp2i__w_call_guest;
     api.on_frame = psp2i__w_on_frame;
     api.on_exit = psp2i__w_on_exit;
+    api.vblank_count = psp2i__w_vblank_count;
+    api.guest_alloc = psp2i__w_guest_alloc; api.guest_free = psp2i__w_guest_free;
+    api.ask = psp2i__w_ask; api.overlay_text = psp2i__w_overlay_text; api.buttons = psp2i__w_buttons;
+    api.setting = psp2i__w_setting;
+    api.set_switch = psp2i__w_set_switch; api.get_switch = psp2i__w_get_switch;
+    api.host_option = psp2i__w_host_option;
+    api.content_pack = psp2i__w_content_pack; api.content_owns = psp2i__w_content_owns;
+    api.on_enable = psp2i__w_on_enable;
+    api.trace_writes = psp2i__w_trace_writes;
     const int rc = psp2i_plugin_init(&api, &info);
     psp2i__set_info(info.name ? info.name : "", info.version ? info.version : "");
     return rc;
@@ -259,6 +374,12 @@ PSP2I_EXPORT_("psp2i_wasm_hook") void psp2i__wasm_hook(uint32_t fn, uint32_t use
 /* The game runs a frame / exit callback. */
 PSP2I_EXPORT_("psp2i_wasm_event") void psp2i__wasm_event(uint32_t fn, uint32_t user) {
     ((psp2i_event_fn)(uintptr_t)fn)((void *)(uintptr_t)user);
+}
+/* The game runs a callback with values (ask's answer, on_enable, trace_writes). */
+PSP2I_EXPORT_("psp2i_wasm_event3") void psp2i__wasm_event3(uint32_t fn, uint32_t user, uint32_t kind,
+                                                           uint32_t a, uint32_t b, uint32_t c) {
+    if (kind == 1) ((psp2i_write_fn)(uintptr_t)fn)(a, b, c, (void *)(uintptr_t)user);
+    else ((psp2i_int_fn)(uintptr_t)fn)((int)a, (void *)(uintptr_t)user);
 }
 #endif /* __wasm__ */
 

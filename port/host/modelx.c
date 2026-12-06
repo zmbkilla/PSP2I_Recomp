@@ -1002,10 +1002,13 @@ static unsigned tex_sig(uint32_t data, uint32_t px) {
     return h && q ? fnv(h, 32) * 31u + fnv(q, 256) : 0;
 }
 
-/* Revised (debug ad hoc mode): models from Data/revised/ take precedence, and
- * the textures they bring (rev) are dropped again when Revised ends. */
-static int g_revised, g_queue_rev;
-static uint32_t g_rev_obj[16];                 /* the objects Revised's models became */
+/* Content packs (modelx_pack, for plugins): while one is on, a model in its
+ * folder takes precedence over the game's, even with LOAD MODELS off; the
+ * textures pack models bring (rev) are dropped again when a pack goes off. */
+#define MAX_PACKS 8
+static char g_pack[MAX_PACKS][256];            /* the packs on, folders under the game folder; first wins */
+static int g_npack, g_queue_rev;
+static uint32_t g_rev_obj[16];                 /* the objects pack models became */
 static int g_nrev_obj;
 
 static void rep_add(const char *name, unsigned key, uint8_t *rgba, int w, int h, int rev) {
@@ -1307,8 +1310,8 @@ static void take_images(void) {
     JLOCK();
     int k = 0;
     while (k < g_njob && g_job[k].done) {
-        if (g_job[k].rgba && (!g_job[k].rev || g_revised)) rep_add(g_job[k].name, g_job[k].key, g_job[k].rgba, g_job[k].w, g_job[k].h, g_job[k].rev);
-        else free(g_job[k].rgba);                    /* Revised ended before it was decoded */
+        if (g_job[k].rgba && (!g_job[k].rev || g_npack)) rep_add(g_job[k].name, g_job[k].key, g_job[k].rgba, g_job[k].w, g_job[k].h, g_job[k].rev);
+        else free(g_job[k].rgba);                    /* its pack went off before it was decoded */
         k++;
     }
     if (k) { memmove(g_job, g_job + k, sizeof *g_job * (size_t)(g_njob - k)); g_njob -= k; }
@@ -1367,7 +1370,7 @@ void modelx_vblank(void) {
     n++;
     take_images();
     rep_check();
-    if (g_revised && n % 600 == 0) {             /* (28ze) Revised textures: decoded and placed? (every 10 s) */
+    if (g_npack && n % 600 == 0) {               /* (28ze) pack textures: decoded and placed? (every 10 s) */
         int nrev = 0, placed = 0, pending = 0;
         for (int i = 0; i < g_nrep; i++) if (g_rep[i].rev) { nrev++; placed += g_rep[i].addr != 0; }
         if (g_worker) {                          /* (the worker's lock exists once it started) */
@@ -1376,7 +1379,7 @@ void modelx_vblank(void) {
             JUNLOCK();
         }
         if (nrev || pending)
-            fprintf(stderr, "models: Revised textures: %d decoded, %d placed on the game's, %d still decoding\n", nrev, placed, pending);
+            fprintf(stderr, "models: pack textures: %d decoded, %d placed on the game's, %d still decoding\n", nrev, placed, pending);
     }
     /* look for the textures (on the worker) when files have loaded, at most twice a second */
     if (!g_worker) return;
@@ -1573,7 +1576,7 @@ static void nl_build(newlist *l) {
     free(used);
 }
 
-/* A Revised map's float positions (psp_gpu_pos_override_add): dropped when the next one imports. */
+/* A pack map's float positions (psp_gpu_pos_override_add): dropped when the next one imports. */
 static float **g_fpos;
 static int g_nfpos, g_capfpos;
 static void fpos_clear(void) {
@@ -1638,7 +1641,7 @@ static uint32_t write_vtxlist(const newlist *l, uint32_t tmpl, float scale) {
      * memory (triangles to one spot on screen, 26d log). It is a copy of the
      * first (the same geometry; the overlay takes the first block's UVs). */
     const uint32_t data = pool_alloc((uint32_t)(L.size * l->ns) * 2u);
-    /* a Revised map's positions also as floats (both blocks): the GPU path draws
+    /* a pack map's positions also as floats (both blocks): the GPU path draws
      * those, so layers closer than the 16-bit step stay apart (paintings, trims) */
     float *fpos = g_queue_rev == 2 ? (float *)malloc(sizeof(float) * 6u * (size_t)l->ns) : NULL;
     const uint32_t vl = pool_alloc(0x30), counts = pool_alloc(4), bones = l->skinned ? pool_alloc(4 * NL_BONES) : 0;
@@ -1646,7 +1649,7 @@ static uint32_t write_vtxlist(const newlist *l, uint32_t tmpl, float scale) {
     /* positions are s16/32768 * scale, as the game's -- one scale for the whole
      * model (the caller's): the game clips a model's lists near the camera with
      * one matrix built for its scale (lists of another scale lost walls there) */
-    int16_t prevp[3] = { 0, 0, 0 };                               /* the entry before's position (Revised joins) */
+    int16_t prevp[3] = { 0, 0, 0 };                               /* the entry before's position (pack maps' joins) */
     for (int i = 0; i < l->ns; i++) {                             /* the strip's vertices, in order */
         const float *f = l->v + NLV * l->strip[i];
         const uint32_t v = data + (uint32_t)(i * L.size);
@@ -1688,7 +1691,7 @@ static uint32_t write_vtxlist(const newlist *l, uint32_t tmpl, float scale) {
             qp[k] = (int16_t)(q > 32767 ? 32767 : q < -32768 ? -32768 : lrintf(q));
             if (fpos) fpos[3 * i + k] = fpos[3 * (l->ns + i) + k] = f[NL_POS + k] / scale;
         }
-        /* Revised maps: the map builder (0x08A827A0) cuts a list into pieces where
+        /* pack maps: the map builder (0x08A827A0) cuts a list into pieces where
          * two strip entries in a row have the same position (our joins), and keeps
          * the pieces in a tree with 16-bit links that a big map overflows. A join's
          * repeat is moved one step (1/32768 of the scale): a hair-thin triangle
@@ -1844,18 +1847,18 @@ static int own_image(const char *img, const char *model) {
     return n && !strncmp(img, model, n);
 }
 
-/* ---- collision for Revised maps ------------------------------------------------------------
+/* ---- collision for pack maps ------------------------------------------------------------
  * A map's collision is its package's collision.unr (Clad 6's decoded in
  * port/HANDOFF.md): a quadtree over (z, x) whose leaves list faces, the
  * faces (three u16 vertex numbers, a surface flag) and the vertices. The
  * field setup builds the game's collision object from it with
- * 0x08ACE4FC(object, data); for a Revised map the data is ours, built here
+ * 0x08ACE4FC(object, data); for a pack map the data is ours, built here
  * from the model's own triangles. Vertex and face numbers and the leaves'
  * starts are 16-bit, so a big map's triangles are simplified first: edges
  * merged where that changes the shape least, until everything fits. */
 static uint32_t g_rev_collision;              /* our collision.unr in guest memory (0: none) */
 static uint32_t g_rev_collision_obj;          /* its object block (what 0x08ACE4FC is given) */
-static uint64_t g_ld_calls, g_ld_rev, g_ld_unclip;   /* hook_list_draw: lists drawn, of a Revised map, CPU clip skipped */
+static uint64_t g_ld_calls, g_ld_rev, g_ld_unclip;   /* hook_list_draw: lists drawn, of a pack map, CPU clip skipped */
 static double g_ld_t;
 
 typedef struct { uint64_t key; int id; } col_cell;
@@ -2938,7 +2941,7 @@ static uint32_t build_collision(const newlist *lists, int nlists, const char *na
 }
 
 /* The game builds a field's collision object from its collision.unr: a
- * Revised map's own (built as it imported) goes in instead of the package's. */
+ * pack map's own (built as it imported) goes in instead of the package's. */
 /* The renderer clips (GL, D3D11): the game's CPU near-plane clip is skipped for
  * every model (modelx_set_gpu_clips). */
 static int g_gpu_clips;
@@ -2951,12 +2954,12 @@ void modelx_set_gpu_clips(int on) {
  * state's bit 0x02000000 (*(*(0x08FA970C + 24) + 68)) it sends strips that
  * reach the camera through the game's CPU near-plane clip (0x08D8C300), which
  * rebuilds them from the list's 16-bit positions in emulated VFPU code (slow;
- * beside a Revised map drawn at full precision their edges no longer met).
+ * beside a pack map drawn at full precision their edges no longer met).
  * With a renderer that clips, lists are drawn whole. */
 #define REV_RENDER_STATE 0x08FA970Cu
 static void hook_list_draw(void (*original)(void)) {
     /* the list's descriptor (instances have copies) and its vertex data at +0x14:
-     * a Revised map's data is what psp_gpu_pos_override_add was given */
+     * a pack map's data is what psp_gpu_pos_override_add was given */
     const uint32_t vl = ok_ptr(psp_cpu.r[4], 8) ? psp_read32(psp_cpu.r[4] + 4) : 0;
     const uint32_t data = ok_ptr(vl, 0x18) ? psp_read32(vl + 0x14) : 0;
     const int rev = data && psp_gpu_pos_override_has(data);
@@ -2965,7 +2968,7 @@ static void hook_list_draw(void (*original)(void)) {
     g_ld_calls++; g_ld_rev += rev; g_ld_unclip += (fl & 0x02000000u) != 0;
     if ((fl & 0x02000000u) && now_ms() - g_ld_t > 10000.0) {
         g_ld_t = now_ms();
-        fprintf(stderr, "models: lists drawn %llu (of a Revised map %llu), the CPU clip skipped for %llu\n",
+        fprintf(stderr, "models: lists drawn %llu (of a pack map %llu), the CPU clip skipped for %llu\n",
                 (unsigned long long)g_ld_calls, (unsigned long long)g_ld_rev, (unsigned long long)g_ld_unclip);
     }
     if (fl & 0x02000000u) {
@@ -2981,7 +2984,7 @@ static void hook_list_draw(void (*original)(void)) {
  * (0x08D92D80 draws the leaf). Low half nonzero: outside, not drawn; zero:
  * inside, drawn directly (0x08D8A3F8); otherwise it crosses the view's edges and
  * goes through the CPU clip (0x08D8BCD8), which rebuilds the strips from their
- * 16-bit positions in emulated VFPU code: on a big Revised map that was most of
+ * 16-bit positions in emulated VFPU code: on a big pack map that was most of
  * the frame (30 fps) and its strips no longer met the full-precision ones
  * (seams). With a renderer that clips, crossing leaves count as inside. The
  * list being drawn is at 0x08EE2620 (its vertex data at +0x14). */
@@ -2999,15 +3002,15 @@ static void hook_leaf_test(void (*original)(void)) {
     if (data && psp_gpu_pos_override_has(data)) g_lt_rev++;
     if (now_ms() - g_lt_t > 10000.0) {
         g_lt_t = now_ms();
-        fprintf(stderr, "models: %llu model leaves crossing the view drawn without the CPU clip (%llu of a Revised map)\n",
+        fprintf(stderr, "models: %llu model leaves crossing the view drawn without the CPU clip (%llu of a pack map)\n",
                 (unsigned long long)g_lt_cross, (unsigned long long)g_lt_rev);
     }
 }
 
 static void hook_collision_new(void (*original)(void)) {
     const uint32_t ob = psp_cpu.r[5];
-    if (g_revised && g_rev_collision) {
-        fprintf(stderr, "models: collision: the Revised map's own (object 0x%08X) instead of the package's (0x%08X)\n", g_rev_collision_obj, ob);
+    if (g_npack && g_rev_collision) {
+        fprintf(stderr, "models: collision: the pack map's own (object 0x%08X) instead of the package's (0x%08X)\n", g_rev_collision_obj, ob);
         psp_cpu.r[5] = g_rev_collision_obj;
         g_rev_collision = 0;
     } else
@@ -3016,7 +3019,7 @@ static void hook_collision_new(void (*original)(void)) {
 }
 
 /* The model at `obj` rebuilt from `path`; the new object, or 0. */
-/* A Revised map's own material for glTF material `gm`: a copy of the game's
+/* A pack map's own material for glTF material `gm`: a copy of the game's
  * material `tmpl` (its colours, texture function, UV scale and texture), with the
  * drawing set from the glTF alpha mode (OPAQUE: no blending or alpha test, depth
  * written; MASK: alpha test at the cutoff; BLEND: blended, depth not written).
@@ -3340,7 +3343,7 @@ static uint32_t import_model(const char *path, uint32_t obj, const rec *r) {
                     if (src >= 0 ? mt == t && (pass || mi.alpha == want_alpha) : mi.tex < 0) pick = k;
                 }
             gmat_of[m] = pick >= 0 ? pick : named_mat >= 0 && named_mat < nmat ? named_mat : 0;
-            if (g_queue_rev) {                                          /* (28zd) how a Revised model's materials map */
+            if (g_queue_rev) {                                          /* (28zd) how a pack model's materials map */
                 matinfo mp;
                 material_of(psp_read32(mats + (uint32_t)gmat_of[m] * 8 + 4), &mp);
                 fprintf(stderr, "models: %s material %d (%s, alpha %d): image %d %s -> slot %d (%s) -> game material %d%s (its slot %d, alpha %d)\n",
@@ -3350,7 +3353,7 @@ static uint32_t import_model(const char *path, uint32_t obj, const rec *r) {
         }
         if (nforeign) fprintf(stderr, "models: %s: %d images are another model's; they replace this one's textures\n", name, nforeign);
     }
-    uint32_t own_mats = 0;                                            /* a Revised map's own materials (numbers nmat + glTF's) */
+    uint32_t own_mats = 0;                                            /* a pack map's own materials (numbers nmat + glTF's) */
     if (g_queue_rev == 2 && ngm > 0 && nmat + ngm < 1024) {
         own_mats = pool_alloc((uint32_t)(nmat + ngm) * 8u);
         for (int k = 0; own_mats && k < nmat * 2; k++) psp_write32(own_mats + (uint32_t)k * 4u, psp_read32(mats + (uint32_t)k * 4u));
@@ -3546,7 +3549,7 @@ static uint32_t import_model(const char *path, uint32_t obj, const rec *r) {
     }
     if (!nlists) { fprintf(stderr, "models: %s: no triangles in %s\n", name, path); goto out; }
 
-    /* Fewer lists than the game's model (a map from elsewhere: Revised's
+    /* Fewer lists than the game's model (a map from elsewhere: a pack's
      * Feldspar, 88 for Clad 6's 251): the game's own tables still name lists
      * by number up to its count, so the rest are filled with a speck each (a
      * triangle of 0.01 at the first list's node). Not for skinned models. */
@@ -3579,7 +3582,7 @@ static uint32_t import_model(const char *path, uint32_t obj, const rec *r) {
             }
         }
     }
-    if (g_queue_rev) {                                                    /* Revised maps: their own collision */
+    if (g_queue_rev) {                                                    /* pack maps: their own collision */
         const double tc = now_ms();
         g_rev_collision = build_collision(lists, nlists, name);
         fprintf(stderr, "models: %s: collision step %.1f ms\n", name, now_ms() - tc);
@@ -3744,7 +3747,7 @@ static void hook_model_setup(void (*original)(void)) {
     const uint32_t res = psp_cpu.r[4], ra = psp_cpu.r[31];
     original();
     save_collision();
-    if ((!g_load_on && !g_revised) || !g_data_dir[0]) return;
+    if ((!g_load_on && !g_npack) || !g_data_dir[0]) return;
     const uint32_t obj = psp_read32(res + 0x10);
     if (!ok_ptr(obj, 0x48) || obj >= PSP_HOST_RAM_BASE) return;
     const rec *r = NULL;
@@ -3767,21 +3770,21 @@ static void hook_model_setup(void (*original)(void)) {
     if (dot) *dot = 0;
     char path[800];
     int rev = 0;
-    if (g_revised) {                           /* Revised: its own models first */
-        snprintf(path, sizeof path, "%s/Data/revised/%s/%s.glb", g_data_dir, group_of(stem), stem);
+    for (int k = 0; k < g_npack && !rev; k++) {   /* content packs: their own models first */
+        snprintf(path, sizeof path, "%s/%s/%s/%s.glb", g_data_dir, g_pack[k], group_of(stem), stem);
         rev = file_exists(path);
     }
     if (!rev) {
         if (!g_load_on) return;
         /* LOAD MODELS leaves maps alone: one name serves many maps (a map
-         * extracted in one mission replaced them all); Revised's own maps
-         * (Data/revised/) still load above. EXTRACT MODELS still writes maps. */
+         * extracted in one mission replaced them all); content packs' own
+         * maps still load above. EXTRACT MODELS still writes maps. */
         if (!strcmp(group_of(stem), "map")) return;
         snprintf(path, sizeof path, "%s/Data/%s/%s.glb", g_data_dir, group_of(stem), stem);
         if (!file_exists(path)) return;
     }
     const double t0 = now_ms();
-    g_queue_rev = rev ? (strcmp(group_of(stem), "map") ? 1 : 2) : 0;   /* 2: a Revised map */
+    g_queue_rev = rev ? (strcmp(group_of(stem), "map") ? 1 : 2) : 0;   /* 2: a pack map */
     if (g_queue_rev == 2) fpos_clear();
     const uint32_t o2 = import_model(path, obj, r);
     g_queue_rev = 0;
@@ -3802,7 +3805,7 @@ static void hook_model_setup(void (*original)(void)) {
             }
             fprintf(stderr, "models: %s's package: %d files\n", r->name, n);
         }
-        if (rev && getenv("PSP2I_REVISED_TRACE")) {   /* debug (28j): which game code reads a Revised model's vertices (the renderer reads
+        if (rev && getenv("PSP2I_PACK_TRACE")) {   /* debug (28j): which game code reads a pack model's vertices (the renderer reads
                       * them directly, so only game code shows): read watches, stacks in game_log.txt */
             const uint32_t vlist = psp_read32(o2 + 0x1C);
             const int nl = (int)psp_read32(o2 + 0x18);
@@ -3830,26 +3833,32 @@ void modelx_start(const char *base_dir, int load) {
     g_load_on = load;
     if (load) read_ahead("Data");
     psp_hook_set(0x08D59624u, hook_model_setup);
-    psp_hook_set(0x08ACE4FCu, hook_collision_new);   /* Revised maps' own collision (hooks.txt) */
+    psp_hook_set(0x08ACE4FCu, hook_collision_new);   /* pack maps' own collision */
     psp_hook_set(0x08D8CA6Cu, hook_list_draw);       /* models' lists drawn without the CPU clip (hooks.txt) */
     psp_hook_set(0x08D8BA7Cu, hook_leaf_test);       /* models' tree leaves: no CPU clip either (hooks.txt) */
 }
 
-int modelx_is_revised_model(uint32_t obj) {
+int modelx_pack_owns(uint32_t obj) {
     for (int i = 0; i < g_nrev_obj; i++) if (g_rev_obj[i] == obj) return 1;
     return 0;
 }
 
-void modelx_set_revised(int on) {
-    on = on != 0;
-    if (on == g_revised) return;
-    g_revised = on;
-    g_nrev_obj = 0;
+int modelx_pack(const char *dir, int on) {
+    if (!dir || !dir[0] || strlen(dir) >= sizeof g_pack[0] || strstr(dir, "..")) return -1;
+    int k = 0;
+    while (k < g_npack && strcmp(g_pack[k], dir)) k++;
     if (on) {
-        fprintf(stderr, "models: Revised: models in Data/revised/ replace the game's (read ahead now)\n");
-        read_ahead("Data/revised");               /* parsed on the worker before a map asks: no long load */
-        return;
+        if (k < g_npack) return 0;
+        if (g_npack >= MAX_PACKS) return -1;
+        snprintf(g_pack[g_npack++], sizeof g_pack[0], "%s", dir);
+        fprintf(stderr, "models: content pack %s on: its models replace the game's (read ahead now)\n", dir);
+        read_ahead(dir);                          /* parsed on the worker before a map asks: no long load */
+        return 0;
     }
+    if (k == g_npack) return 0;
+    for (; k + 1 < g_npack; k++) memcpy(g_pack[k], g_pack[k + 1], sizeof g_pack[0]);
+    g_npack--;
+    g_nrev_obj = 0;
     int n = 0;                                   /* its textures: gone */
     for (int i = 0; i < g_nrep; ) {
         if (!g_rep[i].rev) { i++; continue; }
@@ -3858,5 +3867,6 @@ void modelx_set_revised(int on) {
         n++;
     }
     if (n) g_rep_gen++;
-    fprintf(stderr, "models: Revised ended: %d of its textures dropped\n", n);
+    fprintf(stderr, "models: content pack %s off: %d pack textures dropped\n", dir, n);
+    return 0;
 }

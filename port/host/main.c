@@ -96,6 +96,7 @@
 #include "prod.h"
 #include "present.h"
 #include "plugins.h"
+#include "psp2i_plugin.h"                 /* PSP2I_BTN_* (plugins_input) */
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -112,7 +113,7 @@
 
 /* Which build this is: the first line of the console log (a new name for each
  * build handed over for testing). */
-#define PSP2I_BUILD_NAME "2026-12-06d (120 fixes + smooth roll movement)"
+#define PSP2I_BUILD_NAME "2026-12-06e (Revised as a plugin; any function hookable)"
 #define USER_PARTITION_TOP 0x0A000000u
 #define SCREEN_W 480
 #define SCREEN_H 272
@@ -405,484 +406,19 @@ static int g_dump_key;                     /* F12 pressed: capture on the next v
  * F12 dumps and --capture-every frames stay the game's own. */
 static menu_state g_menu;
 static join_prompt g_jp;                   /* the ad hoc join prompt (join_prompt.c), when the link asks */
-/* DEBUG ONLY (debug_run.bat revised, PSP2I_REVISED_ADHOC=1; never in prod):
- * when Multi Mode is picked in Mode Select, Traditional (today's ad hoc) or
- * Revised (straight into the online lobby: the game's own host session,
- * alone, with the online lobby's zone; no PSN steps, no ad hoc menu). */
+/* The choice prompt (choice_prompt.c): a joiner is shown the host's
+ * plugins, and plugins ask their questions (api->ask) in it. */
 static choice_prompt g_cp;
-static volatile int g_cp_want, g_cp_answer;   /* asked by the game thread, answered by the input */
-enum { CP_MULTI, CP_PLUGINS, CP_SPOT };
+enum { CP_PLUGINS, CP_PLUGIN_ASK };
 static int g_cp_kind;                          /* what g_cp is showing */
-static volatile int g_spot_inside;             /* debug Revised: the player stands on the test spot */
-static volatile int g_rev_teleport_due;        /* debug Revised: YES at the spot, the move not made yet */
-static int g_rev_to_city;                      /* debug Revised: the zone is the city's again (no lobby swap) */
-static uint32_t g_rev_client;                  /* debug Revised: the session server's client for the player */
+static int g_cp_who;                           /* CP_PLUGIN_ASK: the plugin asking */
 static char g_cp_lines[CP_BODY_MAX][48];
 
 /* The choice prompt answered (r: 1 / 2 the row, -1 backed out). */
 static void cp_answered(int r) {
-    const int kind = g_cp_kind;
-    g_cp_kind = CP_MULTI;
-    if (kind == CP_PLUGINS) adhoc_link_plugins_answer(r == 1);
-    else if (kind == CP_SPOT) {
-        fprintf(stderr, "revised ad hoc: spot prompt answered %s\n", r == 1 ? "YES" : r == 2 ? "NO" : "(backed out)");
-        if (r == 1) g_rev_teleport_due = 1;      /* made on the game thread (hook_adhoc_update) */
-    }
-    else g_cp_answer = r;
+    if (g_cp_kind == CP_PLUGINS) adhoc_link_plugins_answer(r == 1);
+    else plugins_ask_answer(g_cp_who, r);
 }
-static int g_revised_lobby;                   /* Revised chosen for this session */
-#ifndef PSP2I_PROD
-/* Mode Select's Multi Mode (party controller mode 7) creates the ad hoc
- * controller (vtable 0x08E44710, update 0x08B2BC88: mode at +32, sub-state
- * at +36). Its mode 1 is the game's ad hoc menu: sub-state 0 makes the menu
- * objects, 1-2 show it, 3 takes Host / Join (host: +84 = 0, +52 = 1, the
- * network dialog 0x08B8A880(), sub-state 4), 4 waits for the dialog and goes
- * to hosting (mode 2). The choice is asked at sub-state 1, the controller
- * held until the answer; Revised then does what Host does and skips to 4. */
-#define FN_ADHOC_UPDATE   0x08B2BC88u
-#define FN_NETCONF_START  0x08B8A880u
-static uint32_t g_rev_ctrl;                   /* the ad hoc controller already asked */
-static int g_rev_asking;
-/* The test spot's teleport (debug Revised), the way a gate moves a player:
- * the field manager (class table 0x08E1BC98, a big object; its update
- * 0x089411B4 calls it) asks to change area through 0x0893DEA0(field): it
- * sends 08:07 {+28 field (+536), +32/+34/+36 three shorts (+540/+544/+548),
- * +38 a count, +40 -1} and starts the player's own side of the change
- * (0x0891F144). The server answers with the arrival bundle (0C:00, 02:0E...).
- * 28a-28d moved the player on the server only (no own side: no map, or the
- * session ended). Guess being tested: +540 is the zone. The call is made only
- * when +540 holds the lobby's zone (2101), set to Clad 6's (2000) first;
- * otherwise the values are only logged. */
-#define FN_SEND_ZONE      0x08D0AC30u
-#define CITY_ZONE         2000u
-#define CITY_FIELD        2010000u
-#define FIELD_MGR_VT      0x08E1BC98u
-#define FN_AREA_CHANGE    0x0893DEA0u
-#define LOBBY_ZONE_ID     2101u
-static uint32_t g_rev_target;                 /* session client +184 as last seen set (logged) */
-static uint32_t rev_find_field_mgr(void) {
-    const uint8_t *ram = (const uint8_t *)psp_mem_ptr(PSP_RAM_BASE, 0x02000000u);
-    if (!ram) return 0;
-    for (uint32_t o = 0x00FB0000u; o + 7000u < 0x02000000u; o += 4) {   /* above the game's image (ends 0x08FAA744) */
-        uint32_t w;
-        memcpy(&w, ram + o, 4);
-        if (w == FIELD_MGR_VT) return PSP_RAM_BASE + o;
-    }
-    return 0;
-}
-static void rev_teleport(void) {
-    g_rev_teleport_due = 0;
-    const uint32_t f = rev_find_field_mgr();
-    if (!f) { fprintf(stderr, "revised ad hoc: teleport: no field manager found (class table 0x%08X)\n", FIELD_MGR_VT); return; }
-    fprintf(stderr, "revised ad hoc: teleport: field manager 0x%08X: +536 %u +540 %d +544 %d +548 %d; +6300 %d +6312 %u +6316 %d +6318 %d +6320 %d; +6324 %u +6328 %u +6340 %u +6342 %u +6344 %u; +6794 %u +6852 %u\n",
-            f, psp_read32(f + 536), (int)psp_read32(f + 540), (int)psp_read32(f + 544), (int)psp_read32(f + 548),
-            (int)psp_read32(f + 6300), psp_read32(f + 6312), (int16_t)psp_read16(f + 6316), (int16_t)psp_read16(f + 6318),
-            (int16_t)psp_read16(f + 6320), psp_read32(f + 6324), psp_read32(f + 6328), psp_read16(f + 6340),
-            psp_read16(f + 6342), psp_read16(f + 6344), psp_read16(f + 6794), psp_read8(f + 6852));
-    /* 28g: in the lobby +536..+548 are all -1: a destination set only when a
-     * gate starts a move (-1: none pending). The teleport sets one: Clad 6's
-     * field and (guess) zone at +540; +544 / +548 stay -1. A real gate's
-     * values are logged by hook_msg_send (08:07 body). */
-    if (psp_read32(f + 536) != 0xFFFFFFFFu && psp_read32(f + 540) != LOBBY_ZONE_ID) {
-        fprintf(stderr, "revised ad hoc: teleport: a move is already pending (+536 %u): not sent\n", psp_read32(f + 536));
-        return;
-    }
-    g_rev_to_city = 1;                       /* the server's zone send keeps 2000 from now on */
-    psp_write32(f + 536, CITY_FIELD);
-    psp_write32(f + 540, CITY_ZONE);
-    fprintf(stderr, "revised ad hoc: teleport: +536 %u +540 %u (+544 %d +548 %d), area change asked (0x%08X)\n",
-            CITY_FIELD, CITY_ZONE, (int)psp_read32(f + 544), (int)psp_read32(f + 548), FN_AREA_CHANGE);
-    psp_call_guest(FN_AREA_CHANGE, f, 0, 0);
-    fprintf(stderr, "revised ad hoc: teleport: after the call +536 %u +540 %d +6794 %u +6852 %u\n",
-            psp_read32(f + 536), (int)psp_read32(f + 540), psp_read16(f + 6794), psp_read8(f + 6852));
-}
-
-/* The game's ad hoc Host / Join menu from the Revised lobby (for the matching
- * terminal's access): the ad hoc controller (vtable 0x08E44710) back to its
- * menu mode 1 through ChangeMode 0x08B29C98(ctrl, mode); sub-state 0 then
- * builds the menu. That visit skips the Traditional / Revised question. Run
- * on the game thread (hook_rev_frame); rev_open_adhoc_menu asks for it. */
-#define FN_CHANGE_MODE    0x08B29C98u
-#define ADHOC_CTRL_VT     0x08E44710u
-static uint32_t g_rev_adhoc;                  /* the ad hoc controller (its last update) */
-static volatile int g_rev_menu_due;
-static int g_rev_menu_skip_ask;               /* the menu was opened from the lobby: no question */
-static void rev_open_adhoc_menu(void) {
-    g_rev_menu_due = 1;
-    fprintf(stderr, "revised ad hoc: the ad hoc menu asked for (from the lobby)\n");
-}
-static void rev_menu_run(void) {
-    g_rev_menu_due = 0;
-    const uint32_t c = g_rev_adhoc;
-    if (!c || psp_read32(c) != ADHOC_CTRL_VT) {
-        fprintf(stderr, "revised ad hoc: ad hoc menu: no ad hoc controller known (0x%08X)\n", c);
-        return;
-    }
-    fprintf(stderr, "revised ad hoc: ad hoc menu: controller 0x%08X mode %u sub %u -> mode 1\n",
-            c, psp_read32(c + 32), psp_read32(c + 36));
-    g_rev_menu_skip_ask = 1;
-    psp_call_guest(FN_CHANGE_MODE, c, 1, 0);
-    fprintf(stderr, "revised ad hoc: ad hoc menu: now mode %u sub %u\n", psp_read32(c + 32), psp_read32(c + 36));
-}
-
-/* The main loop's per-frame pacing call (0x08B86320 -> 0x08B85AB0, the game
- * thread): a pending teleport or menu runs here, then framerate.c's hook. */
-#define FN_REV_FRAME      0x08B85AB0u
-static psp_hook_fn g_rev_frame_prev;
-static void hook_rev_frame(void (*original)(void)) {
-    if (g_rev_teleport_due && g_revised_lobby) rev_teleport();
-    if (g_rev_menu_due && g_revised_lobby) rev_menu_run();
-    if (g_rev_frame_prev) g_rev_frame_prev(original);
-    else original();
-}
-
-static void hook_adhoc_update(void (*original)(void)) {
-    const uint32_t c = psp_cpu.r[4];
-    if (c && psp_read32(c) == ADHOC_CTRL_VT) g_rev_adhoc = c;
-    /* A menu starting over (sub-state 0) is a new visit, even when the new
-     * controller sits at the old one's address (it does: user 19i); opened
-     * from the lobby, it is not asked about. */
-    if (c && psp_read32(c + 32) == 1 && psp_read32(c + 36) == 0) g_rev_ctrl = g_rev_menu_skip_ask ? c : 0;
-    if (c && g_rev_menu_skip_ask && psp_read32(c + 32) == 1 && psp_read32(c + 36) >= 1) g_rev_menu_skip_ask = 0;
-    if (c && c != g_rev_ctrl && psp_read32(c + 32) == 1 && psp_read32(c + 36) == 1) {
-        if (!g_rev_asking) {
-            g_rev_asking = 1;
-            g_cp_answer = 0;
-            g_cp_want = 1;
-            fprintf(stderr, "revised ad hoc: Multi Mode picked: asking Traditional / Revised\n");
-        }
-        if (!g_cp_answer) { psp_cpu.r[2] = 0; return; }   /* held while the prompt is open */
-        const int a = g_cp_answer;
-        g_cp_answer = 0;
-        g_rev_asking = 0;
-        g_rev_ctrl = c;
-        g_revised_lobby = a == 2;
-        g_rev_to_city = 0;
-        g_rev_client = 0;
-        g_rev_target = 0;
-        modelx_set_revised(g_revised_lobby);      /* Revised: Data/revised/ models (Feldspar for Clad 6) */
-        psp_switch[2] = (uint8_t)g_revised_lobby; /* BIG MAPS: map pieces of up to 1024 vertices (switches.txt) */
-        if (a == 2) {
-            psp_write32(c + 84, 0);                 /* host */
-            psp_write8(c + 52, 1);
-            psp_call_guest(FN_NETCONF_START, 0, 0, 0);
-            psp_write32(c + 36, 4);
-            fprintf(stderr, "revised ad hoc: REVISED chosen: hosting alone, straight to the online lobby\n");
-        } else {
-            fprintf(stderr, a == 1 ? "revised ad hoc: TRADITIONAL chosen (ad hoc as usual)\n"
-                                   : "revised ad hoc: prompt closed: TRADITIONAL (the game's menu; Cross there goes back)\n");
-        }
-    }
-    original();
-}
-
-/* The game's own session server (the host's, in ad hoc too) sends a player
- * the zone to stand in through 0x08D0AC30(server client): field at +188,
- * zone at +196 (copied from +208 / +216). Offline and in ad hoc the zone is
- * 2000 (the Clad 6 city); in the online lobby it was 2101 (from the lobby
- * data, 0x08D0B21C). Revised: 2000 becomes 2101. */
-#define FN_SEND_ZONE      0x08D0AC30u
-#define CITY_ZONE         2000u
-#define LOBBY_ZONE        2101u
-/* Map ids from the game's map name table ({id, name} pairs): "city" =
- * 2010000 (0x1EAB90, the default), "robbie_on_0_N" = 4050000 + N; the online
- * lobby used robbie_on_0_1. */
-#define LOBBY_FIELD       4050001u
-static int g_revised_spawn_due;
-static uint32_t g_revised_player;            /* the player placed in the Revised lobby (position at +304) */
-
-/* 0x08A3E77C(obj, pos): places an object (pos = 3 floats x, y, z; kept at
- * obj+304, +600, +632); players carry flag 0x400 at +28 (0x08A28040). The
- * lobby is entered with the city's field, so the city's spawn spot is used;
- * Revised moves the first player placed after the zone switch by
- * PSP2I_REVISED_SPAWN="dx,dz" (default 0,-100: 100 back along z; 20 was still stuck). */
-#define FN_PLACE_OBJECT   0x08A3E77Cu
-static void hook_place_object(void (*original)(void)) {
-    const uint32_t o = psp_cpu.r[4], pos = psp_cpu.r[5];
-    if (g_revised_spawn_due && o && pos && (psp_read32(o + 28) & 0x400u)) {
-        g_revised_spawn_due = 0;
-        g_revised_player = o;
-        float dx = 0.0f, dz = -100.0f;
-        const char *e = getenv("PSP2I_REVISED_SPAWN");
-        if (e) sscanf(e, "%f,%f", &dx, &dz);
-        uint32_t w[3];
-        float p[3];
-        for (int i = 0; i < 3; i++) { w[i] = psp_read32(pos + 4u * i); memcpy(&p[i], &w[i], 4); }
-        fprintf(stderr, "revised ad hoc: player 0x%08X spawns at %.1f %.1f %.1f -> moved by %.1f, %.1f\n",
-                o, p[0], p[1], p[2], dx, dz);
-        p[0] += dx; p[2] += dz;
-        memcpy(&w[0], &p[0], 4); memcpy(&w[2], &p[2], 4);
-        psp_write32(pos, w[0]);
-        psp_write32(pos + 8, w[2]);
-    } else if (g_revised_lobby && g_rev_to_city && o && pos && (psp_read32(o + 28) & 0x400u) && o != g_revised_player) {
-        /* after the teleport the field is new and so is the player object: the position log follows it */
-        float p[3];
-        for (int i = 0; i < 3; i++) { const uint32_t v = psp_read32(pos + 4u * i); memcpy(&p[i], &v, 4); }
-        fprintf(stderr, "revised ad hoc: player object now 0x%08X (was 0x%08X), placed at %.1f %.1f %.1f\n",
-                o, g_revised_player, p[0], p[1], p[2]);
-        g_revised_player = o;
-    }
-    original();
-}
-
-static void hook_send_zone(void (*original)(void)) {
-    const uint32_t c = psp_cpu.r[4];
-    if (c) {
-        const uint32_t field = psp_read32(c + 188), zone = psp_read32(c + 196);
-        if (g_revised_lobby) g_rev_client = c;
-        if (g_revised_lobby && psp_read32(c + 184)) g_rev_target = psp_read32(c + 184);   /* kept for the teleport */
-        fprintf(stderr, "revised ad hoc: vb %llu session client 0x%08X: +184 %08X +188 %u +192 %08X +196 %u +200 %08X +204 %08X +208 %u +212 %08X +216 %u\n",
-                (unsigned long long)psp_sched_vblank_count(), c, psp_read32(c + 184), psp_read32(c + 188), psp_read32(c + 192),
-                psp_read32(c + 196), psp_read32(c + 200), psp_read32(c + 204), psp_read32(c + 208), psp_read32(c + 212), psp_read32(c + 216));
-        if (g_revised_lobby && zone == CITY_ZONE && !g_rev_to_city) {
-            g_revised_spawn_due = 1;                /* the next player placement gets moved */
-            g_revised_player = 0;                   /* (a new session: the old object is gone) */
-            psp_write32(c + 196, LOBBY_ZONE);
-            psp_write32(c + 216, LOBBY_ZONE);
-            /* The field sent stays the city's: sending LOBBY_FIELD (19e, 19k-19m)
-             * gets the player kicked (reason 12, before the map data is even
-             * loaded). PSP2I_REVISED_FIELD=N (mode L) instead swaps only the
-             * server's map data load (hook_map_load). */
-        }
-        fprintf(stderr, "revised ad hoc: vb %llu session sends zone %u field %u%s (now zone %u field %u; state %u key %08X)\n",
-                (unsigned long long)psp_sched_vblank_count(), zone, field,
-                g_revised_lobby && zone == CITY_ZONE && !g_rev_to_city ? " -> online lobby" : "",
-                psp_read32(c + 196), psp_read32(c + 188), psp_read32(c + 128), psp_read32(c + 156));
-    }
-    original();
-}
-
-/* 0x08D0A63C(server client, reason): the session server sends the player
- * 02:24 {reason at +28} and closes its stream. Callers pass 10, 12, 15, 16. */
-#define FN_SERVER_KICK    0x08D0A63Cu
-static void hook_kick(void (*original)(void)) {
-    fprintf(stderr, "revised ad hoc: session server KICKS client 0x%08X, reason %u (from 0x%08X)\n",
-            psp_cpu.r[4], psp_cpu.r[5], psp_cpu.r[31]);
-    original();
-}
-
-/* The move between areas, for the reason-12 kick (debug Revised log):
- * 0x08D0BA3C(client, request) stores the request's key (+12 -> client+156,
- * +16 -> +160) and tells the block side (type 18); 0x08D0AC30 (the zone
- * sender, state at client+128) clears the key once the player is placed;
- * 0x08D0BDB0(client), on the block side's type-18 message, kicks (12) when
- * the key is still set. */
-#define FN_MOVE_REQUEST   0x08D0BA3Cu
-#define FN_MOVE_DONE_MSG  0x08D0BDB0u
-static void log_move(const char *what, uint32_t c) {
-    fprintf(stderr, "revised ad hoc: vb %llu %s: client 0x%08X state %u key %08X %08X block %u field %u zone %u\n",
-            (unsigned long long)psp_sched_vblank_count(), what, c, psp_read32(c + 128),
-            psp_read32(c + 156), psp_read32(c + 160), psp_read32(c + 184), psp_read32(c + 188), psp_read32(c + 196));
-}
-static void hook_move_request(void (*original)(void)) {
-    const uint32_t c = psp_cpu.r[4], q = psp_cpu.r[5];
-    if (c && q) fprintf(stderr, "revised ad hoc: vb %llu move REQUEST from the player: key %08X %08X\n",
-                        (unsigned long long)psp_sched_vblank_count(), psp_read32(q + 12), psp_read32(q + 16));
-    original();
-    if (c) log_move("after the request", c);
-}
-static void hook_move_done_msg(void (*original)(void)) {
-    const uint32_t c = psp_cpu.r[4];
-    if (c) log_move("block side's type-18 message", c);
-    /* Mode L experiment: the lobby data's reload (0x08D2597C empties the
-     * spawned objects) during the block move sends this while the move is
-     * still pending; 0x08D0BDB0 would kick (12) and disconnect. Skipped
-     * whole, to see whether the move completes and the lobby's objects come. */
-    if (c && g_revised_lobby && getenv("PSP2I_REVISED_FIELD") && (psp_read32(c + 156) >> 16)) {
-        fprintf(stderr, "revised ad hoc: lobbymap experiment: type-18 message skipped (no kick)\n");
-        return;
-    }
-    original();
-}
-
-/* The session server's map data (vtable 0x08E828B0): slot 0 0x08D251D0(obj,
- * field) loads city.rel / blank.rel / default.rel for 2010000 / 0x7FFFFFFF /
- * 0, else asks slot +40 0x08D25004(obj, field) for a name and loads
- * ServerData/Quest/QuestData/<name>/chunk.nbl. 0x08D25004 looks the field up
- * in filelist.rel ({u32 id, char *name} pairs) of the archive at obj+148; in
- * ad hoc that list has robbie_off_0_N (2050000+N), not the online lobby's
- * robbie_on_0_N (4050000+N), whose chunks are on the disc all the same
- * (file.fpb entries 4829-4856). Revised: an online lobby field the list
- * lacks is answered with its name. */
-/* Every game message the player's game receives goes through
- * 0x08A67960(msg), which offers it to each class table (msg +0 size, +4
- * class, +5 sub). Debug Revised logs the first 20 of each class:sub, to find
- * the messages that move a player between areas (quest start / return). */
-#define FN_MSG_APPLY      0x08A67960u
-static void hook_msg_apply(void (*original)(void)) {
-    const uint32_t m = psp_cpu.r[4];
-    static uint8_t seen[256][256];
-    if (m) {
-        const uint8_t cl = psp_read8(m + 4), sub = psp_read8(m + 5);
-        if (seen[cl][sub] < 20) {
-            seen[cl][sub]++;
-            fprintf(stderr, "revised flow: vb %llu message %02X:%02X size %u (%u of 20 shown; from 0x%08X)\n",
-                    (unsigned long long)psp_sched_vblank_count(), cl, sub, psp_read32(m), seen[cl][sub], psp_cpu.r[31]);
-        }
-    }
-    original();
-}
-
-/* Messages the game sends: 0x08A66D80(msg) (0x08A66E7C wraps it, its
- * caller's return address saved at the wrapper's sp+0). Debug Revised logs
- * the first 20 of each class:sub, with who sent it: the player's own request
- * that starts an area change (leaving a quest) is what the teleport needs. */
-#define FN_MSG_SEND       0x08A66D80u
-static void hook_msg_send(void (*original)(void)) {
-    const uint32_t m = psp_cpu.r[4], ra = psp_cpu.r[31], sp = psp_cpu.r[29];
-    static uint8_t seen[256][256];
-    if (m) {
-        const uint8_t cl = psp_read8(m + 4), sub = psp_read8(m + 5);
-        if (seen[cl][sub] < 20) {
-            seen[cl][sub]++;
-            fprintf(stderr, "revised flow: vb %llu SENDS %02X:%02X size %u (%u of 20 shown; from 0x%08X, its caller 0x%08X)\n",
-                    (unsigned long long)psp_sched_vblank_count(), cl, sub, psp_read32(m), seen[cl][sub], ra,
-                    ra == 0x08A66E8Cu ? psp_read32(sp) : 0u);
-        }
-        if (cl == 0x08 || (cl == 0x0C && sub == 0x0E)) {     /* area changes: the body, and the field manager */
-            char hex[3 * 48 + 1];
-            const uint32_t n = psp_read32(m) < 76u ? psp_read32(m) : 76u;
-            int k = 0;
-            for (uint32_t i = 28; i < n && k < (int)sizeof hex - 3; i++) k += snprintf(hex + k, sizeof hex - (size_t)k, "%02X ", psp_read8(m + i));
-            fprintf(stderr, "revised flow:   %02X:%02X body from +28: %s\n", cl, sub, hex);
-            const uint32_t s1 = psp_cpu.r[17];
-            if (s1 >= PSP_RAM_BASE && s1 < PSP_RAM_BASE + 0x02000000u && psp_read32(s1) == FIELD_MGR_VT)
-                fprintf(stderr, "revised flow:   field manager 0x%08X: +536 %u +540 %d +544 %d +548 %d; +6312 %u +6316 %d +6318 %d +6320 %d; +6324 %u +6328 %u +6340 %u +6342 %u +6344 %u\n",
-                        s1, psp_read32(s1 + 536), (int)psp_read32(s1 + 540), (int)psp_read32(s1 + 544), (int)psp_read32(s1 + 548),
-                        psp_read32(s1 + 6312), (int16_t)psp_read16(s1 + 6316), (int16_t)psp_read16(s1 + 6318), (int16_t)psp_read16(s1 + 6320),
-                        psp_read32(s1 + 6324), psp_read32(s1 + 6328), psp_read16(s1 + 6340), psp_read16(s1 + 6342), psp_read16(s1 + 6344));
-        }
-    }
-    original();
-}
-
-/* The session server's object set: slot +16 0x08D253FC(obj, field, ...)
- * loads set.rel (city: file-10.nbl) through 0x08D56918, which returns it
- * relocated in place. Entries are 0x34 bytes {-1, u32 type, -1 x6, u16 id,
- * u32, x, y, z, ..., +44 parameter size, +48 parameter offset}. Logged only. */
-#define FN_SET_LOAD       0x08D253FCu
-static void hook_set_load(void (*original)(void)) {
-    const uint32_t field = psp_cpu.r[5], loader = psp_cpu.r[4], from = psp_cpu.r[31];
-    original();
-    const uint32_t root = psp_cpu.r[2];
-    if (g_revised_lobby)
-        fprintf(stderr, "revised ad hoc: vb %llu object set loaded: loader 0x%08X field %u -> 0x%08X (from 0x%08X)\n",
-                (unsigned long long)psp_sched_vblank_count(), loader, field, root, from);
-}
-
-/* Every copy of an object set (the server's, and the player's own game's):
- * 0x08D56918(package, name, ...) loads a named file and returns it relocated
- * in place; set*.rel loads are logged. */
-#define FN_FILE_LOAD      0x08D56918u
-static void hook_file_load(void (*original)(void)) {
-    char name[48];
-    const uint32_t np = psp_cpu.r[5], from = psp_cpu.r[31];
-    size_t n = 0;
-    if (np) for (; n < sizeof name - 1; n++) { const char ch = (char)psp_read8(np + (uint32_t)n); if (!ch) break; name[n] = ch; }
-    name[n] = '\0';
-    original();
-    if (!g_revised_lobby || strncmp(name, "set", 3) || !strstr(name, ".rel")) return;
-    fprintf(stderr, "revised ad hoc: vb %llu file %s loaded -> 0x%08X (from 0x%08X)\n",
-            (unsigned long long)psp_sched_vblank_count(), name, psp_cpu.r[2], from);
-}
-
-/* The player's own game loads its map objects, script and texts from
- * ServerData/Quest/QuestData/<map>/XB/zone<NN>_j.nbl (0x0893B4xx: the map name
- * from 0x08B31DB0, then set_r<N>.rel, script.bin, text.bin from it) through
- * the package constructor 0x08D563C8(package, path). The Revised lobby keeps
- * the city's map id (the server is kicked with the lobby's), so the player's
- * game would load the city's; it gets the online lobby's own package instead
- * (robbie_on_0_1: its four (5, 9) terminals, its script, its texts; file.fpb
- * entry 4831). The server keeps the city's data. */
-#define FN_PACKAGE_OPEN   0x08D563C8u
-static void hook_package_open(void (*original)(void)) {
-    static const char CITY[] = "ServerData/Quest/QuestData/city/XB/zone", LOBBY[] = "robbie_on_0_1";
-    const uint32_t p = psp_cpu.r[5];
-    if (g_revised_lobby && !g_rev_to_city && p) {         /* not after the teleport: Clad 6 keeps its own */
-        char path[128];
-        size_t n = 0;
-        for (; n < sizeof path - 1; n++) { const char ch = (char)psp_read8(p + (uint32_t)n); if (!ch) break; path[n] = ch; }
-        path[n] = '\0';
-        if (!strncmp(path, CITY, sizeof CITY - 1)) {
-            char lobby[128];
-            snprintf(lobby, sizeof lobby, "ServerData/Quest/QuestData/%s/XB/zone%s", LOBBY, path + sizeof CITY - 1);
-            const size_t m = strlen(lobby);
-            if (m < 128) {                          /* the caller's buffer is 128 bytes (0x0893B554) */
-                for (size_t i = 0; i <= m; i++) psp_write8(p + (uint32_t)i, (uint8_t)lobby[i]);
-                fprintf(stderr, "revised ad hoc: the player's map package %s -> %s\n", path, lobby);
-            }
-        }
-    }
-    original();
-}
-
-#define FN_MAP_LOAD       0x08D251D0u
-static void hook_map_load(void (*original)(void)) {
-    const char *e = getenv("PSP2I_REVISED_FIELD");
-    const uint32_t f = e ? (uint32_t)strtoul(e, NULL, 0) : 0u;
-    fprintf(stderr, "revised ad hoc: session server loads map data for %u%s\n", psp_cpu.r[5],
-            g_revised_lobby && f && psp_cpu.r[5] == 2010000u ? " -> the online lobby's instead" : "");
-    if (g_revised_lobby && f && psp_cpu.r[5] == 2010000u) psp_cpu.r[5] = f;
-    original();
-}
-#define FN_FIELD_NAME     0x08D25004u
-static void hook_field_name(void (*original)(void)) {
-    const uint32_t field = psp_cpu.r[5];
-    original();
-    if (!g_revised_lobby || psp_cpu.r[2] || field < 4050000u || field > 4050009u) return;
-    static uint32_t names;                      /* 10 x 16 bytes of game memory, made once */
-    if (!names) {
-        names = psp_sysmem_alloc(160, 1);
-        if (!names) return;
-        for (uint32_t i = 0; i < 10; i++) {
-            char s[16];
-            snprintf(s, sizeof s, "robbie_on_0_%u", i);
-            for (uint32_t k = 0; k < 16; k++) psp_write8(names + i * 16 + k, (uint8_t)s[k]);
-        }
-    }
-    psp_cpu.r[2] = names + (field - 4050000u) * 16;
-    fprintf(stderr, "revised ad hoc: map %u is not in the ad hoc map list: answered robbie_on_0_%u\n",
-            field, field - 4050000u);
-}
-
-/* Flow log for placing the Revised choice (debug mode V only): the party
- * controller's mode changes (0x08B29C98(ctrl, mode): ctrl+32 = mode, Mode
- * Select is mode 3), the Mode Select screen's states (0x08B260F0(ui, state):
- * entries' open/loop/close 6-17, moves 18-25) and scene changes
- * (0x08A886B0(scene, arg)), each with its caller. */
-#define FN_PARTY_MODE     0x08B29C98u
-#define FN_MODESEL_STATE  0x08B260F0u
-#define FN_SCENE_CHANGE   0x08A886B0u
-static void hook_party_mode(void (*original)(void)) {
-    const uint32_t c = psp_cpu.r[4];
-    fprintf(stderr, "revised flow: vb %llu party mode %u -> %u (ctrl 0x%08X, from 0x%08X)\n",
-            (unsigned long long)psp_sched_vblank_count(), c ? psp_read32(c + 32) : 0u, psp_cpu.r[5], c, psp_cpu.r[31]);
-    /* the party controller back at Mode Select / single play: Revised is over
-     * (the ad hoc controller, vtable 0x08E44710, changes modes through the same function) */
-    if (g_revised_lobby && c && psp_read32(c) != 0x08E44710u && (psp_cpu.r[5] == 5 || psp_cpu.r[5] == 6)) {
-        g_revised_lobby = 0;
-        g_rev_to_city = 0;
-        g_rev_client = 0;
-        modelx_set_revised(0);
-        psp_switch[2] = 0;
-        fprintf(stderr, "revised ad hoc: left Multi Mode: Revised off\n");
-    }
-    original();
-}
-static void hook_modesel_state(void (*original)(void)) {
-    const uint32_t u = psp_cpu.r[4];
-    const uint32_t old = u ? psp_read32(u + 56) : 0u;
-    if (u && old != psp_cpu.r[5])
-        fprintf(stderr, "revised flow: vb %llu mode select screen %u -> %u (from 0x%08X)\n",
-                (unsigned long long)psp_sched_vblank_count(), old, psp_cpu.r[5], psp_cpu.r[31]);
-    original();
-}
-static void hook_scene_change(void (*original)(void)) {
-    fprintf(stderr, "revised flow: vb %llu scene change -> %u arg %u (from 0x%08X)\n",
-            (unsigned long long)psp_sched_vblank_count(), psp_cpu.r[4], psp_cpu.r[5], psp_cpu.r[31]);
-    original();
-}
-#endif
 static fps_meter  g_fpsm;
 static fps_meter  g_shownm;                 /* pictures shown (with blended ones: interpolation) */
 static uint32_t   g_host_held, g_host_latched;  /* MI_* from keys the game never sees */
@@ -901,11 +437,14 @@ static void draw_overlay_into(menu_image *im) {
     menu_draw(&g_menu, &img, framerate_game_fps(), g_menu_key_name);
     jp_draw(&g_jp, &img);
     cp_draw(&g_cp, &img);
-    if (g_spot_inside && !g_cp.open && !g_jp.open && !g_menu.open) {   /* debug Revised: the test spot's hint */
-        const char *h = "CIRCLE / ENTER: TELEPORT TO TEST LOAD";
-        const int x = (SCREEN_W - menu_text_width(h)) / 2, y = SCREEN_H - 40;
-        menu_text(&img, x + 1, y + 1, h, 0x000000u);
-        menu_text(&img, x, y, h, 0xFFD040u);
+    if (!g_cp.open && !g_jp.open && !g_menu.open) {   /* plugins' lines (api->overlay_text), bottom up */
+        const char *h;
+        uint32_t rgb;
+        for (int k = 0; k < 8 && plugins_overlay_line(k, &h, &rgb); k++) {
+            const int x = (SCREEN_W - menu_text_width(h)) / 2, y = SCREEN_H - 40 - 10 * k;
+            menu_text(&img, x + 1, y + 1, h, 0x000000u);
+            menu_text(&img, x, y, h, rgb);
+        }
     }
 }
 
@@ -2104,6 +1643,9 @@ static void menu_step(void) {
     if (g_script_stick >= 0) { ax = g_stick[g_script_stick].x; ay = g_stick[g_script_stick].y; }
     uint32_t held = menu_inputs(psp, ax, ay) | g_host_held;
     if (input_sdl_host_buttons() & (INPUT_HOST_GUIDE | INPUT_HOST_RSTICK)) held |= MI_TOGGLE;
+    plugins_input(((held | latched) & MI_UP ? PSP2I_BTN_UP : 0) | ((held | latched) & MI_DOWN ? PSP2I_BTN_DOWN : 0)
+                  | ((held | latched) & MI_LEFT ? PSP2I_BTN_LEFT : 0) | ((held | latched) & MI_RIGHT ? PSP2I_BTN_RIGHT : 0)
+                  | ((held | latched) & MI_CONFIRM ? PSP2I_BTN_CONFIRM : 0) | ((held | latched) & MI_BACK ? PSP2I_BTN_BACK : 0));
 
     /* The ad hoc join prompt: opened when the link asks for the host's
      * address; while open it takes the menu inputs and the menu waits. */
@@ -2112,9 +1654,9 @@ static void menu_step(void) {
         char asked[256];
         int host = 0, port = 0;
         if (!g_jp.open && adhoc_link_prompt_wanted(&host, asked, sizeof asked, &port)) {
-            if (g_revised_lobby && host) {          /* debug Revised: host on the usual port, no question */
+            if (host && plugins_option("adhoc.auto_host")) {   /* a plugin hosts without the question */
                 adhoc_link_prompt_answer(1, asked, port > 0 ? port : g_adhoc_port, NULL);
-                fprintf(stderr, "revised ad hoc: hosting on port %d without the prompt\n", port > 0 ? port : g_adhoc_port);
+                fprintf(stderr, "adhoc: hosting on port %d without the prompt (a plugin's adhoc.auto_host)\n", port > 0 ? port : g_adhoc_port);
             } else { jp_open(&g_jp, host, asked, port); ctrl_commit(); }
         }
         int wrong = 0;                              /* a joiner: the host's room has a password */
@@ -2132,24 +1674,15 @@ static void menu_step(void) {
             }
         }
     }
-    {   /* debug Revised: accept on the test spot opens its prompt */
-        static uint32_t prev;
-        const uint32_t press = (held & ~prev) | latched;
-        prev = held;
-        if (g_spot_inside && (press & MI_CONFIRM) && !g_cp.open && !g_jp.open && !g_menu.open) {
-            cp_open(&g_cp, "TELEPORT TO TEST LOAD", "YES", "LOGS THE CHOICE ONLY (FOR NOW)",
-                    "NO", NULL);
-            g_cp_kind = CP_SPOT;
-            fprintf(stderr, "revised ad hoc: spot prompt opened\n");
+    if (!g_cp.open && !g_jp.open) {             /* a plugin's question (api->ask) */
+        const char *t, *o1, *d1, *o2, *d2;
+        int who;
+        if (plugins_ask_next(&who, &t, &o1, &d1, &o2, &d2)) {
+            cp_open(&g_cp, t, o1, d1, o2, d2);
+            g_cp_kind = CP_PLUGIN_ASK;
+            g_cp_who = who;
             ctrl_commit();
         }
-    }
-    if (g_cp_want && !g_cp.open) {
-        g_cp_want = 0;
-        g_cp_kind = CP_MULTI;
-        cp_open(&g_cp, "MULTI MODE (DEBUG)", "TRADITIONAL", "AD HOC AS IT IS NOW",
-                "REVISED", "STRAIGHT INTO THE ONLINE LOBBY (TEST)");
-        ctrl_commit();
     }
     if (g_cp.open) {
         const int r = cp_update(&g_cp, held & ~MI_TOGGLE, latched & ~MI_TOGGLE);
@@ -2815,35 +2348,6 @@ static void interp_update(uint64_t vb) {
 static void on_vblank(void) {
     uint64_t vb = psp_sched_vblank_count();
     interp_update(vb);
-#ifndef PSP2I_PROD
-    if (g_revised_lobby && g_revised_player && vb % 120 == 0) {   /* debug Revised: where the player stands */
-        float p[3];
-        for (int i = 0; i < 3; i++) { const uint32_t v = psp_read32(g_revised_player + 304 + 4u * i); memcpy(&p[i], &v, 4); }
-        fprintf(stderr, "revised ad hoc: vb %llu player at %.1f %.1f %.1f\n", (unsigned long long)vb, p[0], p[1], p[2]);
-    }
-    if (g_dump_key && g_revised_lobby && g_revised_player) {   /* F12: where the player stands in the shot */
-        float p[3];
-        for (int i = 0; i < 3; i++) { const uint32_t v = psp_read32(g_revised_player + 304 + 4u * i); memcpy(&p[i], &v, 4); }
-        fprintf(stderr, "revised ad hoc: vb %llu F12: player at %.1f %.1f %.1f\n", (unsigned long long)vb, p[0], p[1], p[2]);
-    }
-    if (g_revised_lobby && g_revised_player && !g_rev_to_city) {   /* debug Revised: the test spot (a prompt on accept) */
-        static float sx = 13.7f, sz = 77.0f, sr = 12.0f;
-        static int read_env;
-        if (!read_env) {
-            read_env = 1;
-            const char *e = getenv("PSP2I_REVISED_SPOT");          /* x,z,radius */
-            if (e && *e) sscanf(e, "%f,%f,%f", &sx, &sz, &sr);
-            fprintf(stderr, "revised ad hoc: test spot at x %.1f z %.1f, radius %.1f\n", sx, sz, sr);
-        }
-        float x, z;
-        uint32_t v = psp_read32(g_revised_player + 304); memcpy(&x, &v, 4);
-        v = psp_read32(g_revised_player + 312); memcpy(&z, &v, 4);
-        const int now_in = (x - sx) * (x - sx) + (z - sz) * (z - sz) <= sr * sr;
-        if (now_in != g_spot_inside)
-            fprintf(stderr, "revised ad hoc: %s the test spot (%.1f, %.1f)\n", now_in ? "on" : "off", x, z);
-        g_spot_inside = now_in;
-    } else g_spot_inside = 0;
-#endif
     g_prof_on = g_prof_keyed ? g_prof_keyon : vb >= g_prof_from && (!g_prof_to || vb < g_prof_to);
     {   /* PSP2I_DRAW_DUMP_AT=VBLANK: F12's dump at that vblank (scripted runs) */
         static long long at = -2;
@@ -3484,76 +2988,6 @@ static void watch_backtrace(uint32_t addr, uint32_t value) {
                  (unsigned long long)psp_sched_vblank_count(), line);
 }
 
-#ifndef PSP2I_PROD
-/* Debug Revised: the map geometry builder 0x08A83060(model, out) and the
- * buffers it takes from the game heap (0x08D5D46C(size, align) -> v0). While
- * it runs every guest write is traced; one landing just past the end of one
- * of its buffers (the heap corruption seen with Feldspar) is logged with its
- * call stack, the first few times. */
-#define FN_MAP_BUILDER    0x08A83060u
-#define FN_HEAP_ALLOC     0x08D5D46Cu
-static int g_bld_on;
-static struct { uint32_t at, size; int hits; } g_bld_buf[16];
-static int g_bld_nbuf, g_bld_over;
-static void bld_trace(uint32_t addr, uint32_t width, uint32_t value) {
-    for (int i = 0; i < g_bld_nbuf; i++) {
-        const uint32_t end = g_bld_buf[i].at + g_bld_buf[i].size;
-        if (addr < end || addr >= end + 0x10000u || g_bld_buf[i].hits >= 3) continue;
-        g_bld_buf[i].hits++;
-        g_bld_over++;
-        void *frames[24];
-        const USHORT n = CaptureStackBackTrace(1, 24, frames, NULL);
-        char line[900];
-        stack_names(frames, n, line, sizeof line);
-        gamelog_note("[builder] write %u bytes 0x%08X at 0x%08X = %u bytes past buffer %d (0x%08X, %u bytes); stack:%s",
-                     width, value, addr, addr - end, i, g_bld_buf[i].at, g_bld_buf[i].size, line);
-        fprintf(stderr, "revised flow: map builder writes 0x%08X, %u bytes past buffer %d (0x%08X, %u bytes)\n",
-                addr, addr - end, i, g_bld_buf[i].at, g_bld_buf[i].size);
-    }
-}
-static void hook_heap_alloc(void (*original)(void)) {
-    const uint32_t size = psp_cpu.r[4], ra = psp_cpu.r[31];
-    original();
-    if (g_bld_on && g_bld_nbuf < 16) {
-        g_bld_buf[g_bld_nbuf].at = psp_cpu.r[2];
-        g_bld_buf[g_bld_nbuf].size = size;
-        g_bld_buf[g_bld_nbuf].hits = 0;
-        fprintf(stderr, "revised flow: map builder buffer %d: %u bytes at 0x%08X (from 0x%08X)\n",
-                g_bld_nbuf, size, psp_cpu.r[2], ra);
-        g_bld_nbuf++;
-    }
-}
-static void hook_map_builder(void (*original)(void)) {
-    const uint32_t model = psp_cpu.r[4], out = psp_cpu.r[5];
-    /* 28p experiment: a Revised map (Feldspar) has too many strip pieces for the
-     * builder's tree (16-bit links): skipped, its output (80 bytes) cleared.
-     * PSP2I_REVISED_BUILDER=1 runs it anyway. */
-    if (g_revised_lobby && modelx_is_revised_model(model) && getenv("PSP2I_REVISED_SKIP_BUILDER")) {   /* 28p experiment, now opt-in */
-        fprintf(stderr, "revised flow: vb %llu map builder SKIPPED for the Revised map 0x%08X (%u lists); out 0x%08X cleared\n",
-                (unsigned long long)psp_sched_vblank_count(), model, psp_read32(model + 0x18), out);
-        for (uint32_t k = 0; out && k < 80; k += 4) psp_write32(out + k, 0);
-        psp_cpu.r[2] = 0;
-        return;
-    }
-    if (!getenv("PSP2I_REVISED_TRACE")) {
-        original();
-        const uint32_t r0 = psp_read32(out + 28), r1 = psp_read32(out + 32);
-        if (r0 && r1 > r0)
-            fprintf(stderr, "revised flow: vb %llu map builder: model 0x%08X (%u lists): %u records reserved\n",
-                    (unsigned long long)psp_sched_vblank_count(), model, psp_read32(model + 0x18), (r1 - r0 - 1000u) / 20u);
-        return;
-    }
-    fprintf(stderr, "revised flow: vb %llu map builder: model 0x%08X (%u lists, %u subs), out 0x%08X\n",
-            (unsigned long long)psp_sched_vblank_count(), model, psp_read32(model + 0x18), psp_read32(model + 0x38), out);
-    g_bld_nbuf = 0; g_bld_over = 0; g_bld_on = 1;
-    psp_mem_trace_writes(bld_trace);
-    original();
-    psp_mem_trace_writes(NULL);
-    g_bld_on = 0;
-    fprintf(stderr, "revised flow: map builder done: %d buffers, %d writes past their ends; out +28 0x%08X +32 0x%08X +36 0x%08X\n",
-            g_bld_nbuf, g_bld_over, psp_read32(out + 28), psp_read32(out + 32), psp_read32(out + 36));
-}
-#endif
 #endif
 
 /* ---- crash reporting ---------------------------------------------------------- */
@@ -4272,31 +3706,6 @@ int main(int argc, char **argv) {
     psp_adhoc_set_late_member(adhoc_late_member);
     psp_adhoc_set_join_gate(adhoc_link_join_gate);   /* a room password is asked when the joiner picks the room */
     adhoc_link_use_prompt(1);                  /* a join asks in the game window (join_prompt.c) */
-#ifndef PSP2I_PROD
-    if (getenv("PSP2I_REVISED_ADHOC")) {        /* debug only: Traditional / Revised when Multi Mode is picked */
-        psp_hook_set(FN_ADHOC_UPDATE, hook_adhoc_update);
-        psp_hook_set(FN_SEND_ZONE, hook_send_zone);
-        psp_hook_set(FN_SERVER_KICK, hook_kick);
-        psp_hook_set(FN_MOVE_REQUEST, hook_move_request);
-        psp_hook_set(FN_MOVE_DONE_MSG, hook_move_done_msg);
-        psp_hook_set(FN_FIELD_NAME, hook_field_name);
-        psp_hook_set(FN_MAP_LOAD, hook_map_load);
-        psp_hook_set(FN_SET_LOAD, hook_set_load);
-        psp_hook_set(FN_MSG_APPLY, hook_msg_apply);
-        psp_hook_set(FN_MSG_SEND, hook_msg_send);
-        psp_hook_set(FN_MAP_BUILDER, hook_map_builder);        /* skips it for Revised maps; traced with PSP2I_REVISED_TRACE */
-        if (getenv("PSP2I_REVISED_TRACE")) psp_hook_set(FN_HEAP_ALLOC, hook_heap_alloc);   /* heavy */
-        psp_hook_set(FN_FILE_LOAD, hook_file_load);
-        psp_hook_set(FN_PACKAGE_OPEN, hook_package_open);
-        psp_hook_set(FN_PLACE_OBJECT, hook_place_object);
-        psp_hook_set(FN_PARTY_MODE, hook_party_mode);
-        psp_hook_set(FN_MODESEL_STATE, hook_modesel_state);
-        psp_hook_set(FN_SCENE_CHANGE, hook_scene_change);
-        g_rev_frame_prev = psp_hook_find(FN_REV_FRAME);   /* framerate.c's, run after ours */
-        psp_hook_set(FN_REV_FRAME, hook_rev_frame);
-        fprintf(stderr, "revised ad hoc: debug prompt on (Multi Mode asks Traditional / Revised)\n");
-    }
-#endif
     psp_hook_set(FN_IS_INFRA_MODE, hook_is_infra_mode);   /* PSN-only missions in ad hoc */
     modelx_init();                        /* model names as packages load (EXTRACT MODELS) */
     {

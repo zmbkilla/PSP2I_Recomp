@@ -16,12 +16,13 @@ void modelx_set_gpu_clips(int on);
 void modelx_start(const char *base_dir, int load);
 void modelx_set_load(int on);
 void modelx_vblank(void);
-/* Revised (debug ad hoc mode) on / off: on, a model in Data/revised/<group>/
- * replaces the game's even with LOAD MODELS off; off drops the textures
- * those models brought. */
-void modelx_set_revised(int on);
-/* An object a Revised model became (the map builder skips those, 28p). */
-int  modelx_is_revised_model(uint32_t obj);
+/* Content packs (plugins): while the pack `dir` (a folder under the game
+ * folder) is on, a model in <dir>/<group>/ replaces the game's even with LOAD
+ * MODELS off, and its maps bring their own collision; off drops the textures
+ * pack models brought. 0 done, -1 bad folder or too many packs. */
+int  modelx_pack(const char *dir, int on);
+/* 1: obj is a model a content pack provided. */
+int  modelx_pack_owns(uint32_t obj);
 const uint8_t *modelx_texture(uint32_t addr, int *w, int *h);
 /* Diagnostics (psp_gpu_set_prim_hook): logs each distinct draw that reads a
  * list LOAD MODELS rebuilt, or the game's list it replaced. */

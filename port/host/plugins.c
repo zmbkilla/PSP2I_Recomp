@@ -16,6 +16,7 @@
  * so a plugin that refuses to load leaves nothing behind. */
 
 #include "plugins.h"
+#include "modelx.h"
 #include "psp2i_plugin.h"
 #ifdef PSP2I_WASM_PLUGINS
 #  include "plugins_wasm.h"
@@ -66,6 +67,19 @@ typedef struct {
 } slot_t;
 typedef struct { psp2i_event_fn fn; void *user; int plugin; } event_t;
 
+#define PLUGIN_LINES   4              /* overlay_text lines per plugin */
+#define PLUGIN_PACKS   8              /* content packs per plugin */
+#define PLUGIN_OPTIONS 8              /* host_option values per plugin */
+typedef struct { char text[96]; uint32_t rgb; } line_t;
+typedef struct { char name[32]; int value; } option_t;
+typedef struct {
+    int   state;                      /* 0 none, 1 waiting to be shown, 2 shown, 3 answered */
+    char  title[64], opt[2][32], desc[2][64];
+    psp2i_int_fn fn;
+    void *user;
+    int   answer;
+} ask_t;
+
 typedef struct {
     char  file[260];
     char  name[64];
@@ -76,6 +90,19 @@ typedef struct {
     int   user_on;                      /* switched on in the menu (PLUGINS) */
     int   host_ok;                      /* allowed in the ad hoc session (plugins_restrict) */
     volatile int on;                    /* runs: user_on && host_ok */
+    int   was_on;                       /* `on` as on_enable last heard it */
+    char *ini;                          /* plugins/<stem>.ini, "key=value" lines (NULL: none) */
+    ask_t ask;
+    line_t line[PLUGIN_LINES];
+    char  pack[PLUGIN_PACKS][256];
+    int   npack;
+    uint32_t switches;                  /* psp_switch ids this plugin turned on */
+    option_t opt[PLUGIN_OPTIONS];
+    int   nopt;
+    uint32_t pressed;                   /* buttons pressed since its last buttons() */
+    psp2i_int_fn enable_fn[4];
+    void *enable_user[4];
+    int   nenable;
 } plugin_t;
 
 enum { P_FIRMWARE, P_HOOK, P_FRAME, P_EXIT };
@@ -155,6 +182,184 @@ static int api_hook_function(uint32_t addr, psp2i_hook_fn fn, void *user) {
     return pend(P_HOOK, addr, (void *)fn, user);
 }
 static int api_on_frame(psp2i_event_fn fn, void *user) { return pend(P_FRAME, 0, (void *)fn, user); }
+
+/* ---- general services (the later part of psp2i_api) ---- */
+
+static plugin_t *cur_plugin(void) { return g_cur >= 0 && g_cur < g_nplug + (g_in_init ? 1 : 0) ? &g_plug[g_cur] : NULL; }
+
+static uint64_t api_vblank_count(void) { return psp_sched_vblank_count(); }
+static uint32_t api_guest_alloc(uint32_t n) { return n ? psp_sysmem_alloc(n, 1) : 0; }
+static void     api_guest_free(uint32_t a) { if (a) psp_sysmem_release(a); }
+
+static int api_ask(const char *t, const char *o1, const char *d1, const char *o2, const char *d2, psp2i_int_fn fn, void *user) {
+    plugin_t *p = cur_plugin();
+    if (!p || !fn) return -1;
+    if (p->ask.state == 1 || p->ask.state == 2) return -1;
+    ask_t *a = &p->ask;
+    snprintf(a->title, sizeof a->title, "%s", t ? t : "");
+    snprintf(a->opt[0], sizeof a->opt[0], "%s", o1 ? o1 : "");
+    snprintf(a->opt[1], sizeof a->opt[1], "%s", o2 ? o2 : "");
+    snprintf(a->desc[0], sizeof a->desc[0], "%s", d1 ? d1 : "");
+    snprintf(a->desc[1], sizeof a->desc[1], "%s", d2 ? d2 : "");
+    a->fn = fn; a->user = user; a->answer = 0;
+    a->state = 1;
+    return 0;
+}
+
+static void api_overlay_text(int line, const char *text, uint32_t rgb) {
+    plugin_t *p = cur_plugin();
+    if (!p || line < 0 || line >= PLUGIN_LINES) return;
+    snprintf(p->line[line].text, sizeof p->line[line].text, "%s", text ? text : "");
+    p->line[line].rgb = rgb & 0xFFFFFFu;
+}
+
+static volatile uint32_t g_btn_held;
+static uint32_t api_buttons(uint32_t *pressed) {
+    plugin_t *p = cur_plugin();
+    if (pressed) { *pressed = p ? p->pressed : 0; if (p) p->pressed = 0; }
+    return g_btn_held;
+}
+
+static int api_setting(const char *key, char *out, uint32_t cap) {
+    plugin_t *p = cur_plugin();
+    if (!p || !p->ini || !key || !key[0]) return -1;
+    const size_t kn = strlen(key);
+    for (const char *l = p->ini; *l; ) {
+        const char *e = strchr(l, '\n');
+        const size_t n = e ? (size_t)(e - l) : strlen(l);
+        while (*l == ' ' || *l == '\t') l++;
+        if (!strncmp(l, key, kn)) {
+            const char *v = l + kn;
+            while (*v == ' ' || *v == '\t') v++;
+            if (*v == '=') {
+                v++;
+                while (*v == ' ' || *v == '\t') v++;
+                const char *end = e ? e : l + strlen(l);
+                while (end > v && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) end--;
+                const uint32_t len = (uint32_t)(end - v);
+                if (cap) {
+                    const uint32_t k = len < cap - 1 ? len : cap - 1;
+                    memcpy(out, v, k);
+                    out[k] = 0;
+                }
+                return (int)len;
+            }
+        }
+        if (!e) break;
+        (void)n;
+        l = e + 1;
+    }
+    return -1;
+}
+
+static void ini_load(plugin_t *p) {
+    char path[1000], stem[260];
+    snprintf(stem, sizeof stem, "%s", p->file);
+    char *dot = strrchr(stem, '.');
+    if (dot) *dot = 0;
+    snprintf(path, sizeof path, "%s/%s.ini", g_plugin_dir, stem);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n > 0 && n < (1 << 20) && (p->ini = (char *)malloc((size_t)n + 1)) != NULL) {
+        const size_t got = fread(p->ini, 1, (size_t)n, f);
+        p->ini[got] = 0;
+        for (char *c = p->ini; *c; c++) if (*c == '#' || *c == ';') {   /* comments: to the line's end */
+            while (*c && *c != '\n') *c++ = ' ';
+            if (!*c) break;
+        }
+        fprintf(stderr, "plugins: %s: settings from %s\n", p->file, path);
+    }
+    fclose(f);
+}
+
+static int api_set_switch(int id, int on) {
+    plugin_t *p = cur_plugin();
+    if (!p || id < 0 || id >= 32) return -1;
+    psp_switch[id] = (uint8_t)(on != 0);
+    if (on) p->switches |= 1u << id; else p->switches &= ~(1u << id);
+    return 0;
+}
+static int api_get_switch(int id) { return id >= 0 && id < 32 ? psp_switch[id] : 0; }
+
+static const char *const HOST_OPTIONS[] = { "adhoc.auto_host", NULL };
+static int api_host_option(const char *name, int value) {
+    plugin_t *p = cur_plugin();
+    if (!p || !name) return -1;
+    int known = 0;
+    for (int i = 0; HOST_OPTIONS[i]; i++) known |= !strcmp(HOST_OPTIONS[i], name);
+    if (!known) return -1;
+    for (int i = 0; i < p->nopt; i++) if (!strcmp(p->opt[i].name, name)) { p->opt[i].value = value; return 0; }
+    if (p->nopt >= PLUGIN_OPTIONS) return -1;
+    snprintf(p->opt[p->nopt].name, sizeof p->opt[0].name, "%s", name);
+    p->opt[p->nopt++].value = value;
+    return 0;
+}
+
+static int api_content_pack(const char *dir, int on) {
+    plugin_t *p = cur_plugin();
+    if (!p || !dir) return -1;
+    int k = 0;
+    while (k < p->npack && strcmp(p->pack[k], dir)) k++;
+    if (on && k == p->npack && p->npack >= PLUGIN_PACKS) return -1;
+    if (modelx_pack(dir, on) != 0) return -1;
+    if (on && k == p->npack) snprintf(p->pack[p->npack++], sizeof p->pack[0], "%s", dir);
+    if (!on && k < p->npack) { memmove(p->pack[k], p->pack[k + 1], (size_t)(p->npack - k - 1) * sizeof p->pack[0]); p->npack--; }
+    return 0;
+}
+static int api_content_owns(uint32_t obj) { return modelx_pack_owns(obj); }
+
+static int api_on_enable(psp2i_int_fn fn, void *user) {
+    plugin_t *p = cur_plugin();
+    if (!g_in_init || !p || !fn || p->nenable >= 4) return -1;
+    p->enable_fn[p->nenable] = fn;
+    p->enable_user[p->nenable++] = user;
+    return 0;
+}
+
+static psp2i_write_fn g_tw_fn;
+static void *g_tw_user;
+static int g_tw_plugin = -1;
+static void tw_hook(uint32_t addr, uint32_t width, uint32_t value) {
+    if (!g_tw_fn || g_tw_plugin < 0 || !g_plug[g_tw_plugin].on) return;
+    const int was = g_cur;
+    g_cur = g_tw_plugin;
+    g_tw_fn(addr, width, value, g_tw_user);
+    g_cur = was;
+}
+static int api_trace_writes(psp2i_write_fn fn, void *user) {
+    if (g_cur < 0) return -1;
+    if (g_tw_plugin >= 0 && g_tw_plugin != g_cur) return -1;
+    g_tw_fn = fn; g_tw_user = user;
+    g_tw_plugin = fn ? g_cur : -1;
+    psp_mem_trace_writes(fn ? tw_hook : NULL);
+    return 0;
+}
+
+/* A plugin went off: what it changed in the port is undone (its hooks and
+ * frame callbacks already pass it by), then it is told; on again: told. */
+static void enable_changed(int i) {
+    plugin_t *p = &g_plug[i];
+    const int on = p->on != 0;
+    if (on == p->was_on) return;
+    p->was_on = on;
+    const int was = g_cur;
+    g_cur = i;
+    if (!on) {
+        for (int k = 0; k < p->npack; k++) modelx_pack(p->pack[k], 0);
+        p->npack = 0;
+        for (int id = 0; id < 32; id++) if (p->switches & (1u << id)) psp_switch[id] = 0;
+        p->switches = 0;
+        for (int k = 0; k < PLUGIN_LINES; k++) p->line[k].text[0] = 0;
+        p->nopt = 0;
+        if (p->ask.state == 1) p->ask.state = 0;          /* not shown yet: dropped */
+        if (g_tw_plugin == i) { g_tw_fn = NULL; g_tw_plugin = -1; psp_mem_trace_writes(NULL); }
+    }
+    for (int k = 0; k < p->nenable; k++) p->enable_fn[k](on, p->enable_user[k]);
+    g_cur = was;
+}
 static int api_on_exit(psp2i_event_fn fn, void *user)  { return pend(P_EXIT, 0, (void *)fn, user); }
 
 /* ---- the chains ---- */
@@ -462,7 +667,9 @@ static void load_wasm(const char *file, const char *path) {
     p->user_on = !switched_off(file);
     p->host_ok = 1;
     p->on = p->user_on;
+    p->was_on = p->on;
     file_sha256(path, p->sha256);
+    ini_load(p);
     psp2i_plugin_info info = { NULL, NULL };
     void *w = NULL;
     g_npend = 0; g_in_init = 1; g_cur = k;
@@ -514,7 +721,9 @@ static void load_one(const char *file) {
     p->user_on = !switched_off(file);
     p->host_ok = 1;
     p->on = p->user_on;
+    p->was_on = p->on;
     file_sha256(path, p->sha256);
+    ini_load(p);
     psp2i_plugin_info info = { NULL, NULL };
     g_npend = 0; g_in_init = 1; g_cur = k;
     const int rc = init(&g_api, &info);
@@ -560,6 +769,20 @@ void plugins_load(const char *game_dir, const char *build_name) {
     g_api.save_dir = g_save_dir;
     g_api.read_bytes = api_read_bytes;
     g_api.write_bytes = api_write_bytes;
+    g_api.vblank_count = api_vblank_count;
+    g_api.guest_alloc = api_guest_alloc;
+    g_api.guest_free = api_guest_free;
+    g_api.ask = api_ask;
+    g_api.overlay_text = api_overlay_text;
+    g_api.buttons = api_buttons;
+    g_api.setting = api_setting;
+    g_api.set_switch = api_set_switch;
+    g_api.get_switch = api_get_switch;
+    g_api.host_option = api_host_option;
+    g_api.content_pack = api_content_pack;
+    g_api.content_owns = api_content_owns;
+    g_api.on_enable = api_on_enable;
+    g_api.trace_writes = api_trace_writes;
 
     typedef struct { char s[260]; } name_t;
     name_t *names = NULL;
@@ -598,6 +821,14 @@ void plugins_after_boot(void) {
 }
 
 void plugins_vblank(void) {
+    for (int i = 0; i < g_nplug; i++) {                     /* answers to plugins' questions */
+        ask_t *a = &g_plug[i].ask;
+        if (a->state != 3) continue;
+        a->state = 0;
+        if (!g_plug[i].on) continue;
+        g_cur = i;
+        a->fn(a->answer, a->user);
+    }
     for (int i = 0; i < g_nframe; i++) {
         if (!g_plug[g_frame[i].plugin].on) continue;
         g_cur = g_frame[i].plugin;
@@ -638,6 +869,7 @@ int plugins_restrict(const plugin_id *allowed, int n) {
                     keep ? "on again" : "off (the host does not have this file)");
         g_plug[i].host_ok = keep;
         g_plug[i].on = g_plug[i].user_on && keep;
+        enable_changed(i);
         on += g_plug[i].on;
     }
     return on;
@@ -665,6 +897,58 @@ void plugins_enable(int i, int on) {
     if (i < 0 || i >= g_nplug) return;
     g_plug[i].user_on = on != 0;
     g_plug[i].on = g_plug[i].user_on && g_plug[i].host_ok;
+    enable_changed(i);
     fprintf(stderr, "plugins: %s %s switched %s (menu PLUGINS)%s\n", g_plug[i].name, g_plug[i].version, on ? "on" : "off",
             on && !g_plug[i].host_ok ? "; stays off in this ad hoc session (the host does not have it)" : "");
+}
+
+/* ---- the port's side of the general services ---- */
+
+void plugins_input(uint32_t held) {
+    static uint32_t prev;
+    const uint32_t now_down = held & ~prev;
+    prev = held;
+    g_btn_held = held;
+    if (now_down) for (int i = 0; i < g_nplug; i++) g_plug[i].pressed |= now_down;
+}
+
+int plugins_ask_next(int *who, const char **title, const char **o1, const char **d1, const char **o2, const char **d2) {
+    for (int i = 0; i < g_nplug; i++) {
+        ask_t *a = &g_plug[i].ask;
+        if (a->state != 1 || !g_plug[i].on) continue;
+        a->state = 2;
+        *who = i;
+        *title = a->title; *o1 = a->opt[0]; *d1 = a->desc[0][0] ? a->desc[0] : NULL;
+        *o2 = a->opt[1]; *d2 = a->desc[1][0] ? a->desc[1] : NULL;
+        return 1;
+    }
+    return 0;
+}
+
+void plugins_ask_answer(int who, int answer) {
+    if (who < 0 || who >= g_nplug || g_plug[who].ask.state != 2) return;
+    g_plug[who].ask.answer = answer == 1 || answer == 2 ? answer : 0;
+    g_plug[who].ask.state = 3;                 /* given to the plugin on the game thread (plugins_vblank) */
+}
+
+int plugins_overlay_line(int k, const char **text, uint32_t *rgb) {
+    int n = 0;
+    for (int i = 0; i < g_nplug; i++) {
+        if (!g_plug[i].on) continue;
+        for (int l = 0; l < PLUGIN_LINES; l++) {
+            if (!g_plug[i].line[l].text[0]) continue;
+            if (n++ == k) { *text = g_plug[i].line[l].text; *rgb = g_plug[i].line[l].rgb; return 1; }
+        }
+    }
+    return 0;
+}
+
+int plugins_option(const char *name) {
+    int v = 0;
+    for (int i = 0; i < g_nplug; i++) {
+        if (!g_plug[i].on) continue;
+        for (int k = 0; k < g_plug[i].nopt; k++)
+            if (!strcmp(g_plug[i].opt[k].name, name) && g_plug[i].opt[k].value > v) v = g_plug[i].opt[k].value;
+    }
+    return v;
 }
