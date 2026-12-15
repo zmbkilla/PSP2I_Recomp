@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int plugin_at(const menu_state *m, int idx);
+static int plugin_count(const menu_state *m);
+
 #define REPEAT_DELAY 20
 #define REPEAT_EVERY  6
 
@@ -19,6 +22,7 @@ void menu_init(menu_state *m, int fps, int show_fps) {
     m->rs_on = 1;
     m->gpu_vertex = 1;
     m->fps_fixes = 1;
+    m->ui_scale = 100;
     menu_hide(m, MENU_TOUCH_COLOR);
     menu_hide(m, MENU_TOUCH_ALPHA);
 }
@@ -93,6 +97,7 @@ uint32_t menu_inputs_from_psp(uint32_t psp, uint8_t ax, uint8_t ay) {
 }
 
 float menu_rs_speed(const menu_state *m) { return 1.0f + 0.25f * (float)m->rs_step; }
+float menu_rs_speed_y(const menu_state *m) { return 1.0f + 0.25f * (float)m->rs_step_y; }
 
 int menu_deadzone_pct(const menu_state *m) { return 5 * m->deadzone; }
 void menu_set_deadzone_pct(menu_state *m, int pct) {
@@ -104,9 +109,20 @@ void menu_key_done(menu_state *m) { m->key_wait = 0; }
 
 static int is_binding(int item) { return item >= MENU_KEY_FIRST && item < MENU_KEY_FIRST + KB_N; }
 
-void menu_set_rs_speed(menu_state *m, float speed) {
-    int k = (int)((speed - 1.0f) / 0.25f + 0.5f);
-    m->rs_step = k < 0 ? 0 : k >= MENU_RS_STEPS ? MENU_RS_STEPS - 1 : k;
+static int rs_step_of(float speed) {
+    const int k = (int)((speed - 1.0f) / 0.25f + 0.5f);
+    return k < 0 ? 0 : k >= MENU_RS_STEPS ? MENU_RS_STEPS - 1 : k;
+}
+
+void menu_set_rs_speed(menu_state *m, float speed) { m->rs_step = rs_step_of(speed); }
+void menu_set_rs_speed_y(menu_state *m, float speed) { m->rs_step_y = rs_step_of(speed); }
+
+static int step_rs(int *step, int dir) {
+    const int old = *step;
+    if (dir < 0)      { if (*step > 0) (*step)--; }
+    else if (dir > 0) { if (*step < MENU_RS_STEPS - 1) (*step)++; }
+    else              *step = (*step + 1) % MENU_RS_STEPS;
+    return *step != old ? MFX_RS_SPEED : 0;
 }
 
 static int change(menu_state *m, int dir) {
@@ -119,11 +135,18 @@ static int change(menu_state *m, int dir) {
         return MFX_FPS_CHANGED;
     }
     case MENU_INTERP:      m->interp = !m->interp; return MFX_INTERP;
-    case MENU_FPS_FIXES:   m->fps_fixes = !m->fps_fixes; return MFX_FPS_FIXES;
+    case MENU_FPS_FIXES:   m->fps_fixes = m->fps_fixes == 1 ? 0 : m->fps_fixes == 0 ? 3 : m->fps_fixes >= 3 && m->fps_fixes < 6 ? m->fps_fixes + 1 : 1; return MFX_FPS_FIXES;
     case MENU_FPS_COUNTER: m->show_fps = !m->show_fps;      return MFX_SHOW_FPS;
     case MENU_LOAD_MODELS: m->load_models = !m->load_models; return MFX_LOAD_MODELS;
     case MENU_RENDERER:    m->renderer = (m->renderer + 1) % REN_MENU_CHOICES; return MFX_RENDERER;
     case MENU_RENDER_SCALE: m->render_scale = (m->render_scale + (dir < 0 ? RS_CHOICES - 1 : 1)) % RS_CHOICES; return MFX_RENDER_SCALE;
+    case MENU_UI_SCALE: {
+        const int old = m->ui_scale;
+        if (dir < 0)      { if (m->ui_scale > UI_SCALE_MIN) m->ui_scale -= UI_SCALE_STEP; }
+        else if (dir > 0) { if (m->ui_scale < UI_SCALE_MAX) m->ui_scale += UI_SCALE_STEP; }
+        else              m->ui_scale = m->ui_scale >= UI_SCALE_MAX ? UI_SCALE_MIN : m->ui_scale + UI_SCALE_STEP;
+        return m->ui_scale != old ? MFX_UI_SCALE : 0;
+    }
     case MENU_MASTER_VOL: case MENU_MUSIC_VOL: case MENU_SFX_VOL: {
         int *v = &m->vol[m->sel - MENU_MASTER_VOL];
         const int old = *v;
@@ -168,17 +191,18 @@ static int change(menu_state *m, int dir) {
         else              m->deadzone = (m->deadzone + 1) % MENU_DZ_STEPS;
         return m->deadzone != old ? MFX_DEADZONE : 0;
     }
-    case MENU_RS_SPEED: {
-        const int old = m->rs_step;
-        if (dir < 0)      { if (m->rs_step > 0) m->rs_step--; }
-        else if (dir > 0) { if (m->rs_step < MENU_RS_STEPS - 1) m->rs_step++; }
-        else              m->rs_step = (m->rs_step + 1) % MENU_RS_STEPS;
-        return m->rs_step != old ? MFX_RS_SPEED : 0;
-    }
+    case MENU_RS_SPEED:   return step_rs(&m->rs_step, dir);
+    case MENU_RS_SPEED_Y: return step_rs(&m->rs_step_y, dir);
     default:
         if (m->sel >= MENU_PLUGIN_FIRST && m->sel < MENU_PLUGINS_BACK) {
-            const int k = m->plugin_first + m->sel - MENU_PLUGIN_FIRST;
-            if (k >= m->plugin_n) return 0;
+            const int k = plugin_at(m, m->plugin_first + m->sel - MENU_PLUGIN_FIRST);
+            if (k < 0 || k >= m->plugin_n) return 0;
+            if (m->plugin_mode && dir != 0) return 0;
+            if (dir == 0 && m->plugin_has_settings && m->plugin_has_settings(k)) {
+                m->plugin_settings = k;
+                m->open = 0;
+                return MFX_CLOSED | MFX_PLUGIN_PAGE;
+            }
             m->plugin_changed = k;
             return MFX_PLUGINS;
         }
@@ -194,9 +218,11 @@ int menu_page_of(int item) {
          : item >= MENU_RS_ON ? MENU_PAGE_CONTROLS : MENU_PAGE_MAIN;
 }
 
+static int g_plugin_mode;
+
 static int page_item(int page) {
     return page == MENU_PAGE_TESTS ? MENU_TESTS : page == MENU_PAGE_GRAPHICS ? MENU_GRAPHICS
-         : page == MENU_PAGE_MODS ? MENU_MODS : page == MENU_PAGE_PLUGINS ? MENU_PLUGINS
+         : page == MENU_PAGE_MODS ? MENU_MODS : page == MENU_PAGE_PLUGINS ? (g_plugin_mode ? MENU_PLUGIN_SETTINGS : MENU_PLUGINS)
          : page == MENU_PAGE_KEYS ? MENU_KEYS : MENU_CONTROLS;
 }
 static int parent_page(int page) { return page == MENU_PAGE_KEYS ? MENU_PAGE_CONTROLS : MENU_PAGE_MAIN; }
@@ -204,7 +230,7 @@ static int parent_page(int page) { return page == MENU_PAGE_KEYS ? MENU_PAGE_CON
 static int opens_page(int item) {
     return item == MENU_CONTROLS ? MENU_PAGE_CONTROLS : item == MENU_TESTS ? MENU_PAGE_TESTS
          : item == MENU_GRAPHICS ? MENU_PAGE_GRAPHICS : item == MENU_MODS ? MENU_PAGE_MODS
-         : item == MENU_PLUGINS ? MENU_PAGE_PLUGINS
+         : item == MENU_PLUGINS || item == MENU_PLUGIN_SETTINGS ? MENU_PAGE_PLUGINS
          : item == MENU_KEYS ? MENU_PAGE_KEYS : -1;
 }
 
@@ -215,13 +241,36 @@ static int is_back(int item) {
 
 static int is_plugin_row(int item) { return item >= MENU_PLUGIN_FIRST && item < MENU_PLUGINS_BACK; }
 
+static int plugin_count(const menu_state *m) {
+    if (!m->plugin_mode) return m->plugin_n;
+    int n = 0;
+    for (int k = 0; k < m->plugin_n; k++) n += m->plugin_has_settings && m->plugin_has_settings(k);
+    return n;
+}
+
+static int plugin_at(const menu_state *m, int idx) {
+    if (!m->plugin_mode) return idx;
+    for (int k = 0; k < m->plugin_n; k++)
+        if (m->plugin_has_settings && m->plugin_has_settings(k) && idx-- == 0) return k;
+    return -1;
+}
+
 static int plugin_rows(const menu_state *m) {
-    return m->plugin_n <= 0 ? 1 : m->plugin_n < MENU_PLUGIN_ROWS ? m->plugin_n : MENU_PLUGIN_ROWS;
+    const int n = plugin_count(m);
+    return n <= 0 ? 1 : n < MENU_PLUGIN_ROWS ? n : MENU_PLUGIN_ROWS;
 }
 
 static int shown(const menu_state *m, int item) {
     if (is_plugin_row(item) && item - MENU_PLUGIN_FIRST >= plugin_rows(m)) return 0;
     return !m->hidden[item] && menu_page_of(item) == m->page;
+}
+
+static void open_page(menu_state *m, int item) {
+    if (item == MENU_PLUGINS || item == MENU_PLUGIN_SETTINGS) {
+        m->plugin_mode = item == MENU_PLUGIN_SETTINGS;
+        g_plugin_mode = m->plugin_mode;
+        m->plugin_first = 0;
+    }
 }
 
 static void go_page(menu_state *m, int page, int sel) {
@@ -264,7 +313,7 @@ int menu_update(menu_state *m, uint32_t held, uint32_t latched) {
     }
     if (step && m->page == MENU_PAGE_PLUGINS && is_plugin_row(m->sel)) {
         const int row = m->sel - MENU_PLUGIN_FIRST, rows = plugin_rows(m);
-        if (step > 0 && row == rows - 1 && m->plugin_first + rows < m->plugin_n) { m->plugin_first++; step = 0; }
+        if (step > 0 && row == rows - 1 && m->plugin_first + rows < plugin_count(m)) { m->plugin_first++; step = 0; }
         else if (step < 0 && row == 0 && m->plugin_first > 0) { m->plugin_first--; step = 0; }
     }
     if (step)
@@ -276,10 +325,12 @@ int menu_update(menu_state *m, uint32_t held, uint32_t latched) {
             if (press & MI_CONFIRM) { m->open = 0; fx |= MFX_CLOSED; }
         } else if (m->sel == MENU_QUIT) {
             if (press & MI_CONFIRM) { m->open = 0; fx |= MFX_CLOSED | MFX_QUIT; }
+        } else if (m->sel == MENU_RESTART) {
+            if (press & MI_CONFIRM) { m->open = 0; fx |= MFX_CLOSED | MFX_QUIT | MFX_RESTART; }
         } else if (m->sel == MENU_EXTRACT_MODELS) {
             if (press & MI_CONFIRM) fx |= MFX_EXTRACT;
         } else if (opens_page(m->sel) >= 0) {
-            if (press & (MI_CONFIRM | MI_RIGHT)) go_page(m, opens_page(m->sel), -1);
+            if (press & (MI_CONFIRM | MI_RIGHT)) { open_page(m, m->sel); go_page(m, opens_page(m->sel), -1); }
         } else if (is_back(m->sel)) {
             if (press & (MI_CONFIRM | MI_LEFT)) go_page(m, parent_page(m->page), page_item(m->page));
         } else {
@@ -458,8 +509,9 @@ int menu_touch(menu_state *m, int w, int h, int x, int y) {
     m->sel = item;
     if (item == MENU_CLOSE) { m->open = 0; return MFX_CLOSED; }
     if (item == MENU_QUIT) { m->open = 0; return MFX_CLOSED | MFX_QUIT; }
+    if (item == MENU_RESTART) { m->open = 0; return MFX_CLOSED | MFX_QUIT | MFX_RESTART; }
     if (item == MENU_EXTRACT_MODELS) return MFX_EXTRACT;
-    if (opens_page(item) >= 0) { go_page(m, opens_page(item), -1); return 0; }
+    if (opens_page(item) >= 0) { open_page(m, item); go_page(m, opens_page(item), -1); return 0; }
     if (is_back(item)) { go_page(m, parent_page(m->page), page_item(m->page)); return 0; }
     if (is_editor(item)) return change(m, 0);
     return change(m, x < x0 + VALUE_X + 30 ? -1 : 1);
@@ -475,10 +527,12 @@ void menu_draw(const menu_state *m, menu_image *img, int game_fps, const char *h
 
     int y = y0 + 8;
     char plugins_title[64];
-    if (m->plugin_n > plugin_rows(m))
-        snprintf(plugins_title, sizeof plugins_title, "SETTINGS > PLUGINS (%d-%d OF %d)", m->plugin_first + 1,
-                 m->plugin_first + plugin_rows(m), m->plugin_n);
-    else snprintf(plugins_title, sizeof plugins_title, "SETTINGS > PLUGINS");
+    const char *ptitle = m->plugin_mode ? "SETTINGS > PLUGIN SETTINGS" : "SETTINGS > PLUGINS";
+    const int pcount = plugin_count(m);
+    if (pcount > plugin_rows(m))
+        snprintf(plugins_title, sizeof plugins_title, "%s (%d-%d OF %d)", ptitle, m->plugin_first + 1,
+                 m->plugin_first + plugin_rows(m), pcount);
+    else snprintf(plugins_title, sizeof plugins_title, "%s", ptitle);
     menu_text(img, x0 + 10, y, m->page == MENU_PAGE_CONTROLS ? "SETTINGS > CONTROLS"
                              : m->page == MENU_PAGE_KEYS ? "SETTINGS > CONTROLS > KEYBOARD/MOUSE"
                              : m->page == MENU_PAGE_TESTS ? "SETTINGS > TESTS (60 / 120 FPS)"
@@ -490,14 +544,14 @@ void menu_draw(const menu_state *m, menu_image *img, int game_fps, const char *h
     static const char *const NAMES[MENU_ITEMS] = {
         [MENU_GRAPHICS] = "GRAPHICS", [MENU_MASTER_VOL] = "MASTER VOLUME",
         [MENU_MUSIC_VOL] = "MUSIC VOLUME", [MENU_SFX_VOL] = "SFX VOLUME", [MENU_ATTENUATION] = "ATTENUATION",
-        [MENU_FONT] = "FONT", [MENU_CONTROLS] = "CONTROLS", [MENU_TESTS] = "TESTS", [MENU_EXTRACT_MODELS] = "EXTRACT MODELS", [MENU_LOAD_MODELS] = "LOAD MODELS", [MENU_MODS] = "MODS", [MENU_PLUGINS] = "PLUGINS", [MENU_QUIT] = "QUIT GAME", [MENU_CLOSE] = "CLOSE",
+        [MENU_FONT] = "FONT", [MENU_CONTROLS] = "CONTROLS", [MENU_TESTS] = "TESTS", [MENU_EXTRACT_MODELS] = "EXTRACT MODELS", [MENU_LOAD_MODELS] = "LOAD MODELS", [MENU_MODS] = "MODS", [MENU_PLUGINS] = "PLUGINS", [MENU_PLUGIN_SETTINGS] = "PLUGIN SETTINGS", [MENU_RESTART] = "RESTART GAME", [MENU_QUIT] = "QUIT GAME", [MENU_CLOSE] = "CLOSE",
         [MENU_PSN_MISSIONS] = "AD HOC PSN MISSIONS", [MENU_MODS_BACK] = "BACK", [MENU_PLUGINS_BACK] = "BACK",
-        [MENU_RS_ON] = "RIGHT STICK", [MENU_RS_SPEED] = "SENSITIVITY", [MENU_DEADZONE] = "STICK DEADZONE",
+        [MENU_RS_ON] = "RIGHT STICK", [MENU_RS_SPEED] = "SENSITIVITY X", [MENU_RS_SPEED_Y] = "SENSITIVITY Y", [MENU_DEADZONE] = "STICK DEADZONE",
         [MENU_MOUSE_CAM] = "MOUSE CAMERA", [MENU_KEYS] = "KEYBOARD/MOUSE", [MENU_SWAP_OC] = "CIRCLE/CROSS",
         [MENU_TOUCH_COLOR] = "TOUCH COLOR", [MENU_TOUCH_ALPHA] = "TOUCH OPACITY", [MENU_CONTROLS_BACK] = "BACK",
         [MENU_TEST_TICKS] = "TICK PACING", [MENU_TEST_LOGIC] = "30 HZ LOGIC", [MENU_TESTS_BACK] = "BACK",
         [MENU_FRAME_RATE] = "FRAME RATE", [MENU_FPS_FIXES] = "FPS FIXES", [MENU_FPS_COUNTER] = "FPS COUNTER", [MENU_RESOLUTION] = "RESOLUTION",
-        [MENU_RENDER_SCALE] = "RENDER SCALE", [MENU_RENDERER] = "RENDERER", [MENU_DRAW_DIST] = "DRAW DISTANCE", [MENU_VERTEX_WORK] = "VERTEX WORK", [MENU_INTERP] = "INTERPOLATION",
+        [MENU_RENDER_SCALE] = "RENDER SCALE", [MENU_UI_SCALE] = "UI SCALE", [MENU_RENDERER] = "RENDERER", [MENU_DRAW_DIST] = "DRAW DISTANCE", [MENU_VERTEX_WORK] = "VERTEX WORK", [MENU_INTERP] = "INTERPOLATION",
         [MENU_GRAPHICS_BACK] = "BACK",
         [MENU_KEY_FIRST + KB_UP] = "UP", [MENU_KEY_FIRST + KB_DOWN] = "DOWN", [MENU_KEY_FIRST + KB_LEFT] = "LEFT",
         [MENU_KEY_FIRST + KB_RIGHT] = "RIGHT", [MENU_KEY_FIRST + KB_TRIANGLE] = "TRIANGLE",
@@ -517,8 +571,11 @@ void menu_draw(const menu_state *m, menu_image *img, int game_fps, const char *h
     char rsc[32];
     snprintf(rsc, sizeof rsc, "< %s >%s", menu_render_scale_name(m->render_scale),
              m->render_scale != m->render_scale_now ? " RESTART" : "");
-    char rs[24];
+    char uis[16];
+    snprintf(uis, sizeof uis, "< %d%% >", m->ui_scale);
+    char rs[24], rsy[24];
     snprintf(rs, sizeof rs, "< %.2fX >", (double)menu_rs_speed(m));
+    snprintf(rsy, sizeof rsy, "< %.2fX >", (double)menu_rs_speed_y(m));
     char font[32];
     if (m->font_n > 1) snprintf(font, sizeof font, "< %.18s >", m->font_name);
     else snprintf(font, sizeof font, "%.24s", m->font_name[0] ? m->font_name : "NONE");
@@ -533,27 +590,27 @@ void menu_draw(const menu_state *m, menu_image *img, int game_fps, const char *h
         const uint32_t col = i == m->key_wait ? ORANGE : i == m->sel ? YELLOW : WHITE;
         if (i == m->sel) menu_text(img, x0 + 10, y, ">", col);
         char pname[24];
-        const int pk = m->plugin_first + i - MENU_PLUGIN_FIRST;
-        if (is_plugin_row(i)) snprintf(pname, sizeof pname, "%.18s", !m->plugin_n ? "NO PLUGINS" : m->plugin_label ? m->plugin_label(pk) : "?");
+        const int pk = is_plugin_row(i) ? plugin_at(m, m->plugin_first + i - MENU_PLUGIN_FIRST) : -1;
+        if (is_plugin_row(i)) snprintf(pname, sizeof pname, "%.18s", !pcount ? (m->plugin_mode ? "NO PLUGIN SETTINGS" : "NO PLUGINS") : pk >= 0 && m->plugin_label ? m->plugin_label(pk) : "?");
         menu_text(img, x0 + 22, y, is_plugin_row(i) ? pname : NAMES[i], col);
         const char *v = i == MENU_FRAME_RATE ? (m->fps == 120 ? (m->interp ? "< 120 FPS >" : "< 120 FPS EXPERIMENTAL >")
                                                 : m->fps == 60 ? (m->interp ? "< 60 FPS >" : "< 60 FPS EXPERIMENTAL >") : "< 30 FPS >")
                       : i == MENU_INTERP ? (m->interp ? "< ON >" : "< OFF >")
-                      : i == MENU_FPS_FIXES ? (m->fps_fixes ? "< ON >" : "< OFF >")
+                      : i == MENU_FPS_FIXES ? (m->fps_fixes == 1 ? "< ON >" : m->fps_fixes == 3 ? "< TIMING ONLY >" : m->fps_fixes == 4 ? "< NO ARRIVAL >" : m->fps_fixes == 5 ? "< NO SITES >" : m->fps_fixes == 6 ? "< NO PERIOD >" : "< OFF >")
                       : i == MENU_FPS_COUNTER ? (m->show_fps ? "< ON >" : "< OFF >")
                       : i == MENU_DRAW_DIST ? (m->draw_dist ? "< FAR >" : "< NORMAL >")
                       : i == MENU_VERTEX_WORK ? (m->gpu_vertex ? "< GPU >" : "< CPU >")
                       : i == MENU_EXTRACT_MODELS ? m->model_note
                       : i == MENU_LOAD_MODELS ? (m->load_models ? "< ON >" : "< OFF >")
-                      : i == MENU_GRAPHICS || i == MENU_MODS || i == MENU_PLUGINS ? ">"
-                      : is_plugin_row(i) ? (pk < m->plugin_n ? (m->plugin_enabled && m->plugin_enabled(pk) ? "< ON >" : "< OFF >") : "")
+                      : i == MENU_GRAPHICS || i == MENU_MODS || i == MENU_PLUGINS || i == MENU_PLUGIN_SETTINGS ? ">"
+                      : is_plugin_row(i) ? (pk >= 0 && pk < m->plugin_n ? (m->plugin_mode ? ">" : m->plugin_enabled && m->plugin_enabled(pk) ? "< ON >" : "< OFF >") : "")
                       : i == MENU_TEST_TICKS ? (m->test_ticks ? "< ON >" : "< OFF >")
                       : i == MENU_TEST_LOGIC ? (m->test_logic ? "< ON >" : "< OFF >")
                       : i == MENU_RS_ON ? (m->rs_on ? "< ON >" : "< OFF >") : i == MENU_CONTROLS || i == MENU_TESTS || i == MENU_KEYS ? ">"
                       : i == m->key_wait ? "PRESS A KEY..."
                       : is_binding(i) ? (m->key_name[i - MENU_KEY_FIRST][0] ? m->key_name[i - MENU_KEY_FIRST] : "NONE")
-                      : i == MENU_RS_SPEED ? rs
-                      : i == MENU_RESOLUTION ? res : i == MENU_RENDERER ? ren : i == MENU_RENDER_SCALE ? rsc
+                      : i == MENU_RS_SPEED ? rs : i == MENU_RS_SPEED_Y ? rsy
+                      : i == MENU_RESOLUTION ? res : i == MENU_RENDERER ? ren : i == MENU_RENDER_SCALE ? rsc : i == MENU_UI_SCALE ? uis
                       : i >= MENU_MASTER_VOL && i <= MENU_SFX_VOL ? vol[i - MENU_MASTER_VOL]
                       : i == MENU_ATTENUATION ? att : i == MENU_FONT ? font
                       : i == MENU_SWAP_OC ? (m->swap_oc ? "< SWAPPED >" : "< NORMAL >")

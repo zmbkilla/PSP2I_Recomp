@@ -1,6 +1,8 @@
 /*
  * Copyright (C) 2019 Intel Corporation.  All rights reserved.
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ *
+ * Modified for PSP2i (see README_PSP2I.txt).
  */
 
 #include "wasm_interp.h"
@@ -1596,6 +1598,7 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
 
 #if WASM_ENABLE_LABELS_AS_VALUES == 0
     while (frame_ip < frame_ip_end) {
+        CHECK_INSTRUCTION_LIMIT();
         opcode = *frame_ip++;
 #if WASM_CPU_SUPPORTS_UNALIGNED_ADDR_ACCESS == 0
         frame_ip++;

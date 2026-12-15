@@ -17,4 +17,6 @@ void input_sdl_set_swap_circle_cross(int on);
 
 void input_sdl_right_stick(uint8_t *x, uint8_t *y);
 
+int  input_sdl_controller(char *name, uint32_t cap);
+
 #endif

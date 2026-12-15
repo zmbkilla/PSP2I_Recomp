@@ -26,4 +26,10 @@ int  adhoc_link_plugins_wanted(char lines[][48], int max);
 void adhoc_link_plugins_answer(int ok);
 void adhoc_link_password_answer(int ok, const char *password);
 
+int  adhoc_link_players(int *ids, int max, int *self);
+int  adhoc_link_plugin_send(int to, const char *plugin, const void *data, uint32_t len);
+int  adhoc_link_plugin_recv(int *from, char plugin[32], void **data, uint32_t *len);
+const void *adhoc_link_plugin_bytes(void *data);
+void adhoc_link_plugin_done(void *data);
+
 #endif

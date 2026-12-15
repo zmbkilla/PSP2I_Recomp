@@ -30,6 +30,7 @@ add_executable(psp2i
     host/gamelog.c
     host/logfile.c
     host/modelx.c
+    host/extram.c
     host/glbread.c
     host/functrace.c
     host/lifetime.c
@@ -131,7 +132,7 @@ foreach(d ${PSP2I_LICENSE_DIRS})
         COMMAND ${CMAKE_COMMAND} -E make_directory ${d}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE ${d}/PSP2I_Recomp-LICENSE.txt
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PSPRECOMP_DIR}/LICENSE ${d}/psprecomp-LICENSE.txt
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PSPRECOMP_DIR}/THIRD_PARTY.md ${d}/psprecomp-THIRD_PARTY.md)
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PSPRECOMP_DIR}/THIRD_PARTY.txt ${d}/psprecomp-THIRD_PARTY.txt)
     if(PSP2I_WASM_PLUGINS)
         list(APPEND PSP2I_LICENSE_CMDS
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/third_party/wamr/LICENSE ${d}/WAMR-LICENSE.txt

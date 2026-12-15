@@ -12,7 +12,9 @@ float camera_axis(uint8_t byte, float speed);
 
 void  camera_init(float speed);
 void  camera_set_speed(float speed);
+void  camera_set_speed_y(float speed);
 float camera_speed(void);
+float camera_speed_y(void);
 
 void  camera_set_stick(uint8_t rx, uint8_t ry);
 

@@ -1,6 +1,8 @@
 /*
  * Copyright (C) 2023 Intel Corporation. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ *
+ * Modified for PSP2i (see README_PSP2I.txt).
  */
 
 #include "platform_api_extension.h"
@@ -90,6 +92,15 @@ convert_windows_filetype(os_file_handle handle, DWORD filetype,
                 handle->raw.handle, FileAttributeTagInfo, &file_info,
                 sizeof(file_info));
 
+            if (!success) {
+                FILE_BASIC_INFO basic_info;
+                success = GetFileInformationByHandleEx(
+                    handle->raw.handle, FileBasicInfo, &basic_info,
+                    sizeof(basic_info));
+                if (success)
+                    file_info.FileAttributes = basic_info.FileAttributes;
+            }
+
             if (!success
                 || file_info.FileAttributes == INVALID_FILE_ATTRIBUTES) {
                 error = convert_windows_error_code(GetLastError());
@@ -135,15 +146,21 @@ convert_to_wchar(const char *str, wchar_t *buf, size_t buf_size)
 static __wasi_errno_t
 get_handle_filepath(HANDLE handle, wchar_t *buf, DWORD buf_size)
 {
-    DWORD bufsize_in_chars = buf_size * (sizeof(wchar_t) / sizeof(char));
     DWORD size = GetFinalPathNameByHandleW(
-        handle, buf, bufsize_in_chars, FILE_NAME_NORMALIZED | VOLUME_NAME_NONE);
+        handle, buf, buf_size, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
 
-    if (size > bufsize_in_chars)
+    if (size >= buf_size)
         return __WASI_ENAMETOOLONG;
 
     if (size == 0)
         return convert_windows_error_code(GetLastError());
+
+    if (wcsncmp(buf, L"\\\\?\\UNC\\", 8) == 0) {
+        memmove(buf + 2, buf + 8, (size - 8 + 1) * sizeof(wchar_t));
+    }
+    else if (wcsncmp(buf, L"\\\\?\\", 4) == 0) {
+        memmove(buf, buf + 4, (size - 4 + 1) * sizeof(wchar_t));
+    }
 
     return __WASI_ESUCCESS;
 }

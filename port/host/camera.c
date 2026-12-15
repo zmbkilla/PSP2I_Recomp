@@ -16,6 +16,7 @@
 #define FN_FP_LOOK       0x08A16404u
 
 static float   g_speed = CAMERA_SPEED_MIN;
+static float   g_speed_y = CAMERA_SPEED_MIN;
 static uint64_t n_input_calls, n_yaw_set, n_pitch_set, n_active_calls, n_active_set, n_fp_calls, n_fp_set;
 static uint8_t g_rx = 128, g_ry = 128;
 static float   g_mx, g_my;
@@ -30,7 +31,7 @@ float camera_axis(uint8_t byte, float speed) {
 }
 
 float camera_x(void) { return camera_axis(g_rx, g_speed) + g_mx * g_speed; }
-float camera_y(void) { return camera_axis(g_ry, g_speed) + g_my * g_speed; }
+float camera_y(void) { return camera_axis(g_ry, g_speed_y) + g_my * g_speed_y; }
 
 void camera_mouse(int dx, int dy, double dt) {
     if (!(dt > 0.0 && dt < 0.25)) dt = 1.0 / 60.0;
@@ -56,12 +57,15 @@ void stick_deadzone(uint8_t *x, uint8_t *y, int pct) {
 
 void camera_set_stick(uint8_t rx, uint8_t ry) { g_rx = rx; g_ry = ry; }
 
-void camera_set_speed(float speed) {
+static float clamp_speed(float speed) {
     if (speed < CAMERA_SPEED_MIN) speed = CAMERA_SPEED_MIN;
     if (speed > CAMERA_SPEED_MAX) speed = CAMERA_SPEED_MAX;
-    g_speed = speed;
+    return speed;
 }
+void camera_set_speed(float speed) { g_speed = clamp_speed(speed); }
+void camera_set_speed_y(float speed) { g_speed_y = clamp_speed(speed); }
 float camera_speed(void) { return g_speed; }
+float camera_speed_y(void) { return g_speed_y; }
 
 static void hook_camera_input(void (*original)(void)) {
     const uint32_t yaw = psp_cpu.r[5], pitch = psp_cpu.r[6];
@@ -88,7 +92,7 @@ static void hook_fp_stick(void (*original)(void)) {
     const uint32_t obj = psp_cpu.r[4], x = psp_cpu.r[5], y = psp_cpu.r[6];
     original();
     n_fp_calls++;
-    const float cx = camera_axis(g_rx, g_speed), cy = camera_axis(g_ry, g_speed);
+    const float cx = camera_axis(g_rx, g_speed), cy = camera_axis(g_ry, g_speed_y);
     if ((cx == 0.0f && cy == 0.0f) || !psp_read8(obj + 84)) return;
     if (psp_read_f32(x) != 0.0f || psp_read_f32(y) != 0.0f) return;
     psp_write_f32(x, unit(cx));
@@ -99,7 +103,7 @@ static void hook_fp_stick(void (*original)(void)) {
 static void hook_fp_look(void (*original)(void)) {
     const uint32_t obj = psp_cpu.r[4], x = psp_cpu.r[5], y = psp_cpu.r[6];
     original();
-    const float mx = g_mx_raw * g_speed, my = g_my_raw * g_speed;
+    const float mx = g_mx_raw * g_speed, my = g_my_raw * g_speed_y;
     if ((mx == 0.0f && my == 0.0f) || !psp_read8(obj + 84)) return;
     psp_write_f32(x, psp_read_f32(x) + mx);
     psp_write_f32(y, psp_read_f32(y) - my);
@@ -108,6 +112,7 @@ static void hook_fp_look(void (*original)(void)) {
 
 void camera_init(float speed) {
     camera_set_speed(speed);
+    camera_set_speed_y(speed);
     psp_hook_set(FN_CAMERA_INPUT, hook_camera_input);
     psp_hook_set(FN_CAMERA_ACTIVE, hook_camera_active);
     psp_hook_set(FN_FP_STICK, hook_fp_stick);
@@ -115,8 +120,8 @@ void camera_init(float speed) {
 }
 
 void camera_report(FILE *out) {
-    fprintf(out, "  right-stick camera  input calls %llu (yaw set %llu, pitch set %llu); camera-active calls %llu (forced %llu); first-person calls %llu (set %llu, mouse %llu); %.2fx\n",
+    fprintf(out, "  right-stick camera  input calls %llu (yaw set %llu, pitch set %llu); camera-active calls %llu (forced %llu); first-person calls %llu (set %llu, mouse %llu); %.2fx / %.2fx\n",
             (unsigned long long)n_input_calls, (unsigned long long)n_yaw_set, (unsigned long long)n_pitch_set,
             (unsigned long long)n_active_calls, (unsigned long long)n_active_set,
-            (unsigned long long)n_fp_calls, (unsigned long long)n_fp_set, (unsigned long long)n_fp_mouse, (double)g_speed);
+            (unsigned long long)n_fp_calls, (unsigned long long)n_fp_set, (unsigned long long)n_fp_mouse, (double)g_speed, (double)g_speed_y);
 }

@@ -1,0 +1,28 @@
+name: Setup scripts
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish the setup scripts as a release for this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          short="${GITHUB_SHA::7}"
+          tag="setup-${short}"
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" \
+            setup/setup_recomp.bat setup/setup_recomp.ps1 setup/setup_recomp.sh \
+            --target "$GITHUB_SHA" \
+            --title "Setup scripts (${short})" \
+            --notes "Scripts that download the tools and sources and build PSP2i recompiled from your own ISO. Windows: run setup_recomp.bat. macOS: run setup_recomp.sh. Built from commit ${GITHUB_SHA}."

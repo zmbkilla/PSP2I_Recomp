@@ -16,7 +16,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "bcrypt.lib")
 
-enum { K_HELLO = 1, K_PEERS = 2, K_MSG = 3, K_AUTH = 4, K_PROOF = 5, K_OK = 6, K_PLUGINS = 7 };
+enum { K_HELLO = 1, K_PEERS = 2, K_MSG = 3, K_AUTH = 4, K_PROOF = 5, K_OK = 6, K_PLUGINS = 7, K_PLUG = 8 };
 #define NICK 32
 #define NONCE 16
 #define PROOF 32
@@ -90,6 +90,7 @@ static void new_nonce(uint8_t n[NONCE]) { BCryptGenRandom(NULL, n, NONCE, BCRYPT
 
 typedef struct msg { struct msg *next; uint8_t from[6]; uint32_t len; uint8_t data[]; } msg;
 static msg *g_qhead, *g_qtail;
+static msg *g_phead, *g_ptail;
 
 static void lg(const char *fmt, ...) {
     char line[512];
@@ -129,6 +130,17 @@ static void queue_local(const uint8_t from[6], const uint8_t *data, uint32_t len
     memcpy(m->data, data, len);
     if (g_qtail) g_qtail->next = m; else g_qhead = m;
     g_qtail = m;
+}
+
+static void queue_plug(const uint8_t from[6], const uint8_t *data, uint32_t len) {
+    msg *m = (msg *)malloc(sizeof *m + len);
+    if (!m) return;
+    m->next = NULL;
+    memcpy(m->from, from, 6);
+    m->len = len;
+    memcpy(m->data, data, len);
+    if (g_ptail) g_ptail->next = m; else g_phead = m;
+    g_ptail = m;
 }
 
 static void host_peers_changed(void) {
@@ -275,6 +287,16 @@ static void on_frame(conn *c, const uint8_t *f, uint32_t len) {
             g_npeers++;
         }
         if (g_state == PSP_ADHOC_LINK_ASKING) { lg("in the host's session (%d other player(s))", g_npeers); InterlockedExchange(&g_state, PSP_ADHOC_LINK_UP); }
+    } else if (kind == K_PLUG && len >= 12 + PLUGIN_NAME_LEN && (!g_is_host || c->authed)) {
+        const uint8_t *to = f + 6;
+        const int all = !memcmp(to, BCAST, 6);
+        if (all || !memcmp(to, g_mac, 6)) queue_plug(f, f + 12, len - 12);
+        if (g_is_host)
+            for (int i = 0; i < MAX_CONN; i++) {
+                conn *o = &g_conn[i];
+                if (o == c || o->s == INVALID_SOCKET || !o->authed) continue;
+                if (all || !memcmp(to, o->mac, 6)) send_frame(o->s, K_PLUG, f, len, NULL, 0);
+            }
     } else if (kind == K_MSG && len >= 12 && (!g_is_host || c->authed)) {
         const uint8_t *from = f, *to = f + 6, *data = f + 12;
         const uint32_t dlen = len - 12;
@@ -782,6 +804,8 @@ static void l_end(void) {
         if (g_conn[i].s != INVALID_SOCKET) { closesocket(g_conn[i].s); g_conn[i].s = INVALID_SOCKET; free(g_conn[i].in); g_conn[i].in = NULL; }
     while (g_qhead) { msg *n = g_qhead->next; free(g_qhead); g_qhead = n; }
     g_qtail = NULL;
+    while (g_phead) { msg *n = g_phead->next; free(g_phead); g_phead = n; }
+    g_ptail = NULL;
     g_npeers = 0;
     if (g_state != PSP_ADHOC_LINK_IDLE) lg("session ended");
     if (InterlockedExchange(&g_pl_restricted, 0)) plugins_restrict(NULL, -1);
@@ -836,6 +860,70 @@ static int l_recv(uint8_t from[6], uint8_t *buf, uint32_t cap) {
     free(m);
     return n;
 }
+
+static int mac_id(const uint8_t m[6]) {
+    return (int)(((uint32_t)m[2] << 24 | (uint32_t)m[3] << 16 | (uint32_t)m[4] << 8 | m[5]) & 0x7FFFFFFFu);
+}
+
+int adhoc_link_players(int *ids, int max, int *self) {
+    if (self) *self = mac_id(g_mac);
+    if (g_state != PSP_ADHOC_LINK_UP) return 0;
+    EnterCriticalSection(&g_lock);
+    int n = 0;
+    for (int i = 0; i < g_npeers; i++) {
+        if (ids && n < max) ids[n] = mac_id(g_peers[i].mac);
+        n++;
+    }
+    LeaveCriticalSection(&g_lock);
+    return n;
+}
+
+int adhoc_link_plugin_send(int to, const char *plugin, const void *data, uint32_t len) {
+    if (g_state != PSP_ADHOC_LINK_UP || !plugin || len > FRAME_MAX - 64 - PLUGIN_NAME_LEN || (len && !data)) return -1;
+    uint8_t hdr[12 + PLUGIN_NAME_LEN];
+    memset(hdr, 0, sizeof hdr);
+    memcpy(hdr, g_mac, 6);
+    int found = to < 0;
+    EnterCriticalSection(&g_lock);
+    if (to < 0) memcpy(hdr + 6, BCAST, 6);
+    else
+        for (int i = 0; i < g_npeers; i++)
+            if (mac_id(g_peers[i].mac) == to) { memcpy(hdr + 6, g_peers[i].mac, 6); found = 1; break; }
+    if (!found) { LeaveCriticalSection(&g_lock); return -1; }
+    snprintf((char *)hdr + 12, PLUGIN_NAME_LEN, "%s", plugin);
+    const int all = to < 0;
+    int rc = -1;
+    if (g_is_host) {
+        for (int i = 0; i < MAX_CONN; i++) {
+            conn *c = &g_conn[i];
+            if (c->s == INVALID_SOCKET || !c->authed || (!all && memcmp(hdr + 6, c->mac, 6))) continue;
+            if (send_frame(c->s, K_PLUG, hdr, sizeof hdr, (const uint8_t *)data, len) == 0) rc = 0;
+        }
+        if (all) rc = 0;
+    } else if (g_conn[0].s != INVALID_SOCKET) {
+        rc = send_frame(g_conn[0].s, K_PLUG, hdr, sizeof hdr, (const uint8_t *)data, len);
+    }
+    LeaveCriticalSection(&g_lock);
+    return rc;
+}
+
+int adhoc_link_plugin_recv(int *from, char plugin[PLUGIN_NAME_LEN], void **data, uint32_t *len) {
+    EnterCriticalSection(&g_lock);
+    msg *m = g_phead;
+    if (m) { g_phead = m->next; if (!g_phead) g_ptail = NULL; }
+    LeaveCriticalSection(&g_lock);
+    if (!m) return 0;
+    *from = mac_id(m->from);
+    memcpy(plugin, m->data, PLUGIN_NAME_LEN);
+    plugin[PLUGIN_NAME_LEN - 1] = 0;
+    *len = m->len - PLUGIN_NAME_LEN;
+    *data = m;
+    return 1;
+}
+
+void adhoc_link_plugin_done(void *data) { free(data); }
+
+const void *adhoc_link_plugin_bytes(void *data) { return ((msg *)data)->data + PLUGIN_NAME_LEN; }
 
 static const psp_adhoc_link LINK = { l_begin, l_state, l_end, l_self, l_peers, l_send, l_recv };
 

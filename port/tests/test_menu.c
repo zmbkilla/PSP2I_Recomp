@@ -53,6 +53,12 @@ static void test_open_close(void) {
     CHECK(menu_update(&m, MI_LEFT, 0) == 0 && m.open);
     menu_update(&m, 0, 0);
     CHECK(menu_update(&m, MI_CONFIRM, 0) == (MFX_CLOSED | MFX_QUIT) && !m.open);
+
+    menu_update(&m, 0, 0);
+    menu_update(&m, MI_TOGGLE, 0); menu_update(&m, 0, 0);
+    for (int i = 0; i < 3; i++) { menu_update(&m, MI_UP, 0); menu_update(&m, 0, 0); }
+    CHECK(m.sel == MENU_RESTART);
+    CHECK(menu_update(&m, MI_CONFIRM, 0) == (MFX_CLOSED | MFX_QUIT | MFX_RESTART) && !m.open);
 }
 
 static void test_values(void) {
@@ -124,6 +130,19 @@ static void test_values(void) {
     CHECK(menu_render_scale_rows(RS_NATIVE) == 272 && menu_render_scale_rows(RS_720P) == 720 &&
           menu_render_scale_rows(RS_1080P) == 1080 && !strcmp(menu_render_scale_name(RS_720P), "720P"));
     m.render_scale = RS_NATIVE;
+    menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
+    CHECK(m.sel == MENU_UI_SCALE && m.ui_scale == 100);
+    CHECK(menu_update(&m, MI_RIGHT, 0) == MFX_UI_SCALE && m.ui_scale == 110);
+    menu_update(&m, 0, 0);
+    CHECK(menu_update(&m, MI_LEFT, 0) == MFX_UI_SCALE && m.ui_scale == 100);
+    menu_update(&m, 0, 0);
+    for (int i = 0; i < 8; i++) { menu_update(&m, MI_LEFT, 0); menu_update(&m, 0, 0); }
+    CHECK(m.ui_scale == UI_SCALE_MIN && menu_update(&m, MI_LEFT, 0) == 0);
+    menu_update(&m, 0, 0);
+    m.ui_scale = UI_SCALE_MAX;
+    CHECK(menu_update(&m, MI_CONFIRM, 0) == MFX_UI_SCALE && m.ui_scale == UI_SCALE_MIN);
+    menu_update(&m, 0, 0);
+    m.ui_scale = 100;
     menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
     CHECK(m.sel == MENU_RENDERER && m.renderer == REN_D3D11);
     CHECK(menu_update(&m, MI_RIGHT, 0) == MFX_RENDERER && m.renderer == REN_GL);
@@ -206,6 +225,14 @@ static void test_values(void) {
     menu_update(&m, 0, 0);
     menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
     CHECK(m.sel == MENU_RS_SPEED);
+    menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
+    CHECK(m.sel == MENU_RS_SPEED_Y && menu_rs_speed_y(&m) == 1.0f);
+    CHECK(menu_update(&m, MI_RIGHT, 0) == MFX_RS_SPEED && menu_rs_speed_y(&m) == 1.25f && menu_rs_speed(&m) == 1.0f);
+    menu_update(&m, 0, 0);
+    CHECK(menu_update(&m, MI_LEFT, 0) == MFX_RS_SPEED && menu_rs_speed_y(&m) == 1.0f);
+    menu_update(&m, 0, 0);
+    menu_set_rs_speed_y(&m, 1.75f); CHECK(menu_rs_speed_y(&m) == 1.75f && menu_rs_speed(&m) == 1.0f);
+    menu_set_rs_speed_y(&m, 1.0f);
     menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
     CHECK(m.sel == MENU_DEADZONE && m.deadzone == 0 && menu_deadzone_pct(&m) == 0);
     CHECK(menu_update(&m, MI_LEFT, 0) == 0 && m.deadzone == 0);
@@ -365,6 +392,8 @@ static void test_values(void) {
     CHECK(menu_update(&m, MI_CONFIRM, 0) == 0 && m.page == MENU_PAGE_MAIN && m.sel == MENU_PLUGINS);
     menu_update(&m, 0, 0);
     menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
+    CHECK(m.sel == MENU_RESTART);
+    menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
     CHECK(m.sel == MENU_QUIT);
     menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
     CHECK(m.sel == MENU_CLOSE);
@@ -495,6 +524,7 @@ static void test_rs_speed(void) {
     menu_update(&m, MI_UP, 0); menu_update(&m, 0, 0);
     menu_update(&m, MI_UP, 0); menu_update(&m, 0, 0);
     menu_update(&m, MI_UP, 0); menu_update(&m, 0, 0);
+    menu_update(&m, MI_UP, 0); menu_update(&m, 0, 0);
     menu_update(&m, MI_CONFIRM, 0); menu_update(&m, 0, 0);
     menu_update(&m, MI_DOWN, 0); menu_update(&m, 0, 0);
     CHECK(m.sel == MENU_RS_SPEED && m.page == MENU_PAGE_CONTROLS);
@@ -599,8 +629,8 @@ static void test_draw(void) {
 
     m.open = 1;
     menu_draw(&m, &img, 30, "F1");
-    CHECK(changed_inside(96, 16, 384, 255));
-    CHECK(!changed_outside(96, 16, 384, 255));
+    CHECK(changed_inside(96, 11, 384, 261));
+    CHECK(!changed_outside(96, 11, 384, 261));
 
     for (int i = 0; i < 480 * 272; i++) g_img[i] = 0xFF808080u;
     fps_draw(&fm, &img);
@@ -766,9 +796,16 @@ static void test_camera_hooks(void) {
 
     camera_set_speed(2.0f);
     cam_frame();
-    CHECK(psp_read_f32(CAM_YAW) == -2.0f * 127.0f / 128.0f && psp_read_f32(CAM_PITCH) == -2.0f);
+    CHECK(psp_read_f32(CAM_YAW) == -2.0f * 127.0f / 128.0f && psp_read_f32(CAM_PITCH) == -1.0f);
+    g_game_yaw = g_game_pitch = 0.0f;
+    camera_set_speed(1.0f); camera_set_speed_y(2.0f);
+    cam_frame();
+    CHECK(psp_read_f32(CAM_YAW) == -(127.0f / 128.0f) && psp_read_f32(CAM_PITCH) == -2.0f);
+    camera_set_speed(2.0f);
     camera_set_speed(5.0f);  CHECK(camera_speed() == 2.0f);
     camera_set_speed(0.5f);  CHECK(camera_speed() == 1.0f);
+    camera_set_speed_y(5.0f);  CHECK(camera_speed_y() == 2.0f);
+    camera_set_speed_y(0.5f);  CHECK(camera_speed_y() == 1.0f);
 
     camera_set_stick(131, 125);
     cam_frame();
@@ -802,7 +839,7 @@ static void test_touch_host(void) {
 
     int x, y, bw, bh;
     menu_box(&m, 480, 272, &x, &y, &bw, &bh);
-    CHECK(bh == 261 + 11 * (11 - 16));
+    CHECK(bh == 261 + 11 * (12 - 16));
     int row0 = y + 8 + 9 + 8;
     CHECK(menu_touch(&m, 480, 272, x + 140, row0 + 11 + 3) == MFX_AUDIO && m.sel == MENU_SFX_VOL && m.vol[VOL_SFX] == VOL_STEPS - 1);
     CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 11 + 3) == MFX_AUDIO && m.vol[VOL_SFX] == VOL_STEPS);
@@ -810,10 +847,10 @@ static void test_touch_host(void) {
 
     menu_hide_none(&m);
     menu_box(&m, 480, 272, &x, &y, &bw, &bh);
-    CHECK(bh == 261 + 11 * (9 - 16));
+    CHECK(bh == 261 + 11 * (10 - 16));
     row0 = y + 8 + 9 + 8;
     CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 3) == MFX_RS_ON && !m.rs_on);
-    const int alpha_row = row0 + 11 * 7, color_row = row0 + 11 * 6;
+    const int alpha_row = row0 + 11 * 8, color_row = row0 + 11 * 7;
     CHECK(menu_touch(&m, 480, 272, x + 200, alpha_row + 3) == MFX_TOUCH && m.touch_alpha == TOUCH_ALPHA_DEFAULT + 1);
     CHECK(menu_touch(&m, 480, 272, x + 140, alpha_row + 3) == MFX_TOUCH && m.touch_alpha == TOUCH_ALPHA_DEFAULT);
     for (int i = 0; i < 12; i++) menu_touch(&m, 480, 272, x + 140, alpha_row + 3);
@@ -821,8 +858,8 @@ static void test_touch_host(void) {
     CHECK(menu_touch(&m, 480, 272, x + 200, color_row + 3) == MFX_TOUCH && m.touch_color == TOUCH_WHITE);
     CHECK(menu_touch(&m, 480, 272, x + 140, color_row + 3) == MFX_TOUCH && m.touch_color == TOUCH_DEFAULT);
     CHECK(menu_touch_color_parse("yellow") == TOUCH_YELLOW && menu_touch_color_parse("nope") < 0);
-    CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 11 * 3 + 3) == MFX_MOUSE_CAM && m.mouse_cam);
-    CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 11 * 4 + 3) == 0 && m.page == MENU_PAGE_KEYS);
+    CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 11 * 4 + 3) == MFX_MOUSE_CAM && m.mouse_cam);
+    CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 11 * 5 + 3) == 0 && m.page == MENU_PAGE_KEYS);
     menu_box(&m, 480, 272, &x, &y, &bw, &bh);
     row0 = y + 8 + 9 + 8;
     CHECK(menu_touch(&m, 480, 272, x + 140, row0 + 11 * KB_CROSS + 3) == MFX_KEY_WAIT && m.key_wait == MENU_KEY_FIRST + KB_CROSS);
@@ -831,7 +868,7 @@ static void test_touch_host(void) {
     CHECK(menu_touch(&m, 480, 272, 2, 2) == 0 && m.page == MENU_PAGE_CONTROLS && m.sel == MENU_KEYS);
     menu_box(&m, 480, 272, &x, &y, &bw, &bh);
     row0 = y + 8 + 9 + 8;
-    CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 11 * 8 + 3) == 0 && m.page == MENU_PAGE_MAIN && m.sel == MENU_CONTROLS);
+    CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 11 * 9 + 3) == 0 && m.page == MENU_PAGE_MAIN && m.sel == MENU_CONTROLS);
     menu_box(&m, 480, 272, &x, &y, &bw, &bh);
     row0 = y + 8 + 9 + 8;
     CHECK(menu_touch(&m, 480, 272, x + 200, row0 + 11 * 6 + 3) == 0 && m.page == MENU_PAGE_CONTROLS);

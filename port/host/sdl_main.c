@@ -743,7 +743,7 @@ static void menu_apply(int fx) {
     int save = 0;
     if (fx & MFX_FPS_CHANGED) { framerate_set(g_menu.fps); save = 1; }
     if (fx & MFX_SHOW_FPS) { g_fps_on = g_menu.show_fps; save = 1; }
-    if (fx & MFX_RS_SPEED) { camera_set_speed(menu_rs_speed(&g_menu)); save = 1; }
+    if (fx & MFX_RS_SPEED) { camera_set_speed(menu_rs_speed(&g_menu)); camera_set_speed_y(menu_rs_speed_y(&g_menu)); save = 1; }
     if (fx & MFX_RS_ON) save = 1;
     if (fx & MFX_AUDIO) { audio_apply(); save = 1; }
     if (fx & MFX_SWAP_OC) { g_swap_oc = g_menu.swap_oc; save = 1; }
@@ -832,7 +832,7 @@ int main(int argc, char **argv) {
         if (freopen(log, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
         if (freopen(log, "a", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
     }
-    fprintf(stderr, "psp2i: build \"2026-12-06e android (GE thread)\"\n");
+    fprintf(stderr, "psp2i: build \"2026-12-13a android\"\n");
     fprintf(stderr, "psp2i: files in %s\n", g_base);
     int fps = 30;
     read_ini(&fps);
@@ -911,7 +911,7 @@ int main(int argc, char **argv) {
     fps_meter_init(&g_fm);
     menu_init(&g_menu, fps, g_fps_on);
     {
-        static const int HIDE[] = { MENU_RESOLUTION, MENU_RENDERER, MENU_ATTENUATION, MENU_FONT, MENU_TESTS, MENU_QUIT,
+        static const int HIDE[] = { MENU_RESOLUTION, MENU_RENDERER, MENU_ATTENUATION, MENU_FONT, MENU_TESTS, MENU_QUIT, MENU_RESTART, MENU_UI_SCALE,
                                     MENU_EXTRACT_MODELS, MENU_LOAD_MODELS, MENU_DEADZONE, MENU_MOUSE_CAM, MENU_KEYS,
                                     MENU_DRAW_DIST, MENU_VERTEX_WORK, MENU_RENDER_SCALE };
         menu_hide_none(&g_menu);

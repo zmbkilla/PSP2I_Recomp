@@ -27,18 +27,29 @@ Current capabilities include:
 * Native Windows, Android, Mac Os executable
 * Direct3D 11 rendering
 * OpenGL rendering
+* Render scale, resolution, fullscreen and UI scale options
+* Draw distance option
 * SDL3 input support
-* Keyboard and controller input
-* Right-stick camera control
+* Keyboard and controller input, with rebindable keyboard/mouse keys
+* Right-stick camera control, mouse camera, stick sensitivity and deadzone
+* Circle/Cross swap
 * Experimental 120 fps mode (display must support 120fps to show option)
 * Interpolated 120 fps mode (game runs 60 fps while rendering is done at 120 fps)
 * Optional 60 FPS mode
 * Original 30 FPS mode
+* FPS fixes for animations, movement and timers at 60 / 120 fps
+* FPS counter
+* Master, music and sound effect volume
+* Font option
 * Official website loading (shown in the game window)
 * mod options
+* Model extraction (glTF) and loading of replacement models
 * Password for Adhoc rooms
 * Joining Adhoc rooms mid session
-* plugin system using web assembly
+* PSN-only missions playable in Adhoc
+* Restart game from the menu
+* plugin system using web assembly: one `.wasm` file for every platform, loaded and reloaded while the game runs, with its own settings page in the menu
+* Setup scripts that download the tools and build the game from your own ISO (published as a release for each commit)
 
 > This project is actively being developed. Capabilities and compatibility may change as development progresses.
 
@@ -89,7 +100,7 @@ Generate the PSP2i recompilation code from the game's `EBOOT.BIN`:
 ```bash
 cd port
 
-../psprecomp/build/tools/allegrexrecomp/Release/allegrexrecomp.exe emit ../FinalBuild/EBOOT.BIN gen recomp --hooks hooks.txt --fixes fixes.txt --switches switches.txt
+../psprecomp/build/tools/allegrexrecomp/Release/allegrexrecomp.exe emit ../FinalBuild/EBOOT.BIN gen recomp --hooks hooks.txt --fixes fixes.txt --switches switches.txt --fps30 fps30.txt --siteload siteload.txt --hook-all
 
 cd ..
 ```
@@ -154,13 +165,14 @@ The build contains or downloads the following. Each licence text is copied into 
 
 | Component | Licence | How it is used |
 |---|---|---|
-| [psprecomp](https://github.com/zmbkilla/psprecomp) | MIT | The recompiler and runtime, compiled in. Its [THIRD_PARTY.md](https://github.com/zmbkilla/psprecomp/blob/main/THIRD_PARTY.md) carries uOFW's MIT notice (the save-data cipher) and pspsdk's BSD notice (the savedata encryption steps, from Jim Paris and psp123's samples). |
+| [psprecomp](https://github.com/zmbkilla/psprecomp) | MIT | The recompiler and runtime, compiled in. Its [THIRD_PARTY.txt](https://github.com/zmbkilla/psprecomp/blob/main/THIRD_PARTY.txt) carries uOFW's MIT notice (the save-data cipher) and pspsdk's BSD notice (the savedata encryption steps, from Jim Paris and psp123's samples). |
 | [SDL3](https://github.com/libsdl-org/SDL) | zlib | `SDL3.dll`: controllers and sound. |
 | [FFmpeg](https://github.com/FFmpeg/FFmpeg/tree/n5.1.4) release n5.1.4, `libavcodec/atrac*` | LGPL 2.1 or later | `psp2i_atrac.dll`, loaded at run time. Built from FFmpeg's own files (the build refuses any file without FFmpeg's LGPL notice) and this project's small compat layer, which is also LGPL 2.1 or later; it is built from its own repository, `psp2i_atrac` (next to `port/`). The DLL's complete source ships next to it as `licenses/psp2i_atrac-source.zip` (builds on its own); you may replace the DLL with your own build. |
 | [OpenH264](https://github.com/cisco/openh264) 2.6.0 | BSD-2-Clause (headers); Cisco's binary licence (DLL) | Movies. Only the headers are used at build time; the game downloads Cisco's DLL from Cisco on first start (`openh264=off` in `psp2i_display.ini` turns this off). |
 | [bzip2](https://sourceware.org/bzip2/) 1.0.8 | BSD-style | Compiled in, to unpack Cisco's download. |
 | [webview](https://github.com/webview/webview) 0.12.0 | MIT | "Open website": the page in the game window. |
 | [WebView2 SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2) header 1.0.2903.40 | BSD-3-Clause | The same; the page is drawn by Windows' own Edge WebView2, nothing extra is shipped. |
+| [WAMR](https://github.com/wasm-micro-runtime/wasm-micro-runtime) WAMR-2.4.6 | Apache-2.0 WITH LLVM-exception | Runs `.wasm` plugins, compiled in from `port/third_party/wamr`. Files changed for PSP2i are listed in `port/third_party/wamr/README_PSP2I.txt`. |
 | Gradle wrapper (`port/android/gradlew*`) | Apache-2.0 | Android builds only. |
 
 ### References

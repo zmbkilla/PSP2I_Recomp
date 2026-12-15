@@ -183,7 +183,7 @@ cp "$SRC/port/build-macos/"*.dylib "$GAME/" 2>/dev/null || true
 cp "$EBOOT" "$GAME/EBOOT.BIN"
 cp "$SRC/LICENSE" "$GAME/licenses/PSP2I_Recomp-LICENSE.txt" 2>/dev/null || true
 cp "$SRC/psprecomp/LICENSE" "$GAME/licenses/psprecomp-LICENSE.txt" 2>/dev/null || true
-cp "$SRC/psprecomp/THIRD_PARTY.md" "$GAME/licenses/psprecomp-THIRD_PARTY.md" 2>/dev/null || true
+cp "$SRC/psprecomp/THIRD_PARTY.txt" "$GAME/licenses/psprecomp-THIRD_PARTY.txt" 2>/dev/null || true
 cat > "$GAME/Launch-PSP2i.command" <<'SH'
 set -e
 cd "${0:A:h}"

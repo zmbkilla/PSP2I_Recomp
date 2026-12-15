@@ -1235,6 +1235,31 @@ static void rt_xfer(rt_entry *t, rt_entry *o, uint32_t a, uint32_t b, int own) {
     const uint32_t rt = rt_rowbytes(t);
     uint32_t y0 = (i0 - t->off) / rt, y1 = (i1 - t->off + rt - 1) / rt;
     if (y1 > t->h) y1 = t->h;
+    const int64_t dofs = (int64_t)o->off - (int64_t)t->off;
+    if (g_rs != 1.0f && o->fmt == t->fmt && o->stride == t->stride && dofs % (int64_t)rt == 0 && y0 < y1) {
+        const int64_t dy = dofs / (int64_t)rt;
+        const uint32_t sa = (uint32_t)((int64_t)y0 - dy), sb = (uint32_t)((int64_t)y1 - dy);
+        const GLint w = (GLint)(o->sw < t->sw ? o->sw : t->sw);
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, o->fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+        glBlitFramebuffer(0, rs_px(sa), w, rs_px(sb), 0, rs_px(y0), w, rs_px(y1), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (g_ip && twin_get(t) && twin_get(o)) {
+            twin_flush();
+            for (int k = 0; k < g_ip; k++) {
+                glDisable(GL_SCISSOR_TEST);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, o->fbo2[k]);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo2[k]);
+                glBlitFramebuffer(0, rs_px(sa), w, rs_px(sb), 0, rs_px(y0), w, rs_px(y1), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            }
+        }
+        if (own) rows_mark(t, y0, y1);
+        n_xfer++;
+        FILE *tr = trace_out();
+        if (tr) fprintf(tr, "  gl: GPU blit VRAM+0x%06X/%u fmt %d -> VRAM+0x%06X/%u fmt %d rows %u-%u\n",
+                        o->off, o->stride, o->fmt, t->off, t->stride, t->fmt, y0, y1);
+        return;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glViewport(0, 0, (GLsizei)t->sw, (GLsizei)t->sh);
     glEnable(GL_SCISSOR_TEST);
@@ -1472,10 +1497,52 @@ static tq_entry *tq_add(rt_entry *t) {
     return &g_tq[g_tq_n++];
 }
 
+static float g_ui_scale = 1.0f;
+static uint64_t n_ui_scaled;
+void gl_ge_set_ui_scale(float s) { g_ui_scale = s < 0.25f ? 0.25f : s > 4.0f ? 4.0f : s; }
+
+static float ui_anchor(float c, float size) { return c < size / 3.0f ? 0.0f : c > size * 2.0f / 3.0f ? size : size * 0.5f; }
+
+static int ui_scale_draw(const psp_gpu_state *st, const psp_gpu_vertex *v, int nverts, psp_gpu_state *st2,
+                         psp_gpu_vertex **out) {
+    static psp_gpu_vertex buf[VB_VERTS];
+    if (g_ui_scale == 1.0f || !st->through || st->clear || (uint32_t)nverts > VB_VERTS) return 0;
+    if ((st->fb_addr & 0x0F000000u) != 0x04000000u || st->fb_stride < 480) return 0;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int i = 0; i < nverts; i++) {
+        if (v[i].x < x0) x0 = v[i].x; if (v[i].x > x1) x1 = v[i].x;
+        if (v[i].y < y0) y0 = v[i].y; if (v[i].y > y1) y1 = v[i].y;
+    }
+    if (x1 - x0 >= 440.0f || y1 - y0 >= 240.0f) return 0;
+    const float ax = ui_anchor((x0 + x1) * 0.5f, 480.0f), ay = ui_anchor((y0 + y1) * 0.5f, 272.0f), s = g_ui_scale;
+    for (int i = 0; i < nverts; i++) {
+        buf[i] = v[i];
+        buf[i].x = ax + (v[i].x - ax) * s;
+        buf[i].y = ay + (v[i].y - ay) * s;
+    }
+    *st2 = *st;
+    if (!(st->sx0 == 0 && st->sy0 == 0 && st->sx1 >= 479 && st->sy1 >= 271)) {
+        float a = ax + ((float)st->sx0 - ax) * s, b = ax + ((float)st->sx1 + 1.0f - ax) * s;
+        float c = ay + ((float)st->sy0 - ay) * s, d = ay + ((float)st->sy1 + 1.0f - ay) * s;
+        if (a < 0.0f) a = 0.0f; if (c < 0.0f) c = 0.0f;
+        if (b > 480.0f) b = 480.0f; if (d > 272.0f) d = 272.0f;
+        if (b <= a || d <= c) return 0;
+        st2->sx0 = (int)a; st2->sy0 = (int)c; st2->sx1 = (int)(b + 0.999f) - 1; st2->sy1 = (int)(d + 0.999f) - 1;
+    }
+    *out = buf;
+    n_ui_scaled++;
+    return 1;
+}
+
 static void tl_flush(void);
-static int gl_draw(const psp_gpu_state *st, const psp_gpu_vertex *v, int nverts) {
+static int gl_draw(const psp_gpu_state *st_in, const psp_gpu_vertex *v_in, int nverts) {
     tl_flush();
     if (nverts <= 0 || (uint32_t)nverts > VB_VERTS) return 1;
+    psp_gpu_state st_ui;
+    psp_gpu_vertex *v_ui = NULL;
+    const int ui = ui_scale_draw(st_in, v_in, nverts, &st_ui, &v_ui);
+    const psp_gpu_state *st = ui ? &st_ui : st_in;
+    const psp_gpu_vertex *v = ui ? v_ui : v_in;
     depth_entry *d;
     GLuint tex;
     float uvs[2];
@@ -2374,6 +2441,8 @@ void gl_ge_report(FILE *out) {
             (unsigned long long)n_draws, (unsigned long long)n_tris, (unsigned long long)n_uploads,
             (unsigned long long)n_readbacks, (unsigned long long)n_tex_decodes,
             (unsigned long long)n_rt_tex, (unsigned long long)n_approx);
+    if (n_ui_scaled) fprintf(out, "  gl ui scale         %.0f%%: %llu 2D draws moved toward their screen edge\n",
+                             (double)(g_ui_scale * 100.0f), (unsigned long long)n_ui_scaled);
     if (n_ip_frames) {
         char s[512];
         gl_ge_interp_stats(s, sizeof s);
@@ -2404,4 +2473,9 @@ void gl_ge_report(FILE *out) {
                 (unsigned long long)n_gpu_frames, (double)g_gpu_ns / 1e6 / (double)n_gpu_frames,
                 (unsigned long long)g_gpu_hist[0], (unsigned long long)g_gpu_hist[1],
                 (unsigned long long)g_gpu_hist[2], (unsigned long long)g_gpu_hist[3]);
+}
+
+void gl_ge_counts(uint64_t *draws, uint64_t *uploads) {
+    if (draws) *draws = n_draws;
+    if (uploads) *uploads = n_uploads;
 }

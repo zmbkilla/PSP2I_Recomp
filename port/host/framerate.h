@@ -5,6 +5,7 @@
 void framerate_init(int fps);
 
 void framerate_set(int fps);
+void framerate_reapply(void);
 int  framerate_target(void);
 
 int  framerate_game_fps(void);

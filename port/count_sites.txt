@@ -1,4 +1,3 @@
-# rate-count sites (testwork/make_count_list.py): address group
 0x088053CC scaled
 0x088055B8 scaled
 0x0880577C scaled

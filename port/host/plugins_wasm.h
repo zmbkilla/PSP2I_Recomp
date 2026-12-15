@@ -9,6 +9,7 @@ extern "C" {
 
 int  plugins_wasm_init(const char *path, const psp2i_api *api, psp2i_plugin_info *info, void **handle);
 void plugins_wasm_free(void *handle);
+int  plugins_wasm_busy(void *handle);
 
 #ifdef __cplusplus
 }

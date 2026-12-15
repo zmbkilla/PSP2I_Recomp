@@ -138,8 +138,29 @@ static void sdl_put(int ch, const int16_t *pcm, uint32_t frames) {
         done += n;
     }
 }
+static SDL_AudioStream *g_pstream;
+int audio_plugin_queued(void) { return g_sdl && g_pstream ? A.GetAudioStreamQueued(g_pstream) / 4 : 0; }
+void audio_plugin_put(const int16_t *pcm, uint32_t frames) {
+    if (!g_sdl || !frames) return;
+    if (!g_pstream) {
+        const SDL_AudioSpec spec = { SDL_AUDIO_S16LE, 2, AUDIO_RATE };
+        g_pstream = A.OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+        if (!g_pstream) return;
+        A.ResumeAudioStreamDevice(g_pstream);
+    }
+    if (g_master == 1.0f) { A.PutAudioStreamData(g_pstream, pcm, (int)(frames * 4)); return; }
+    int16_t tmp[2048 * 2];
+    for (uint32_t done = 0; done < frames; ) {
+        const uint32_t n = frames - done < 2048 ? frames - done : 2048;
+        for (uint32_t i = 0; i < n * 2; i++) tmp[i] = (int16_t)((float)pcm[done * 2 + i] * g_master);
+        A.PutAudioStreamData(g_pstream, tmp, (int)(n * 4));
+        done += n;
+    }
+}
 #else
 static void sdl_put(int ch, const int16_t *pcm, uint32_t frames) { (void)ch; (void)pcm; (void)frames; }
+int audio_plugin_queued(void) { return 0; }
+void audio_plugin_put(const int16_t *pcm, uint32_t frames) { (void)pcm; (void)frames; }
 #endif
 
 static void wav_header(FILE *f, uint32_t data_bytes) {
@@ -162,8 +183,12 @@ static void wav_header(FILE *f, uint32_t data_bytes) {
     fseek(f, 0, SEEK_END);
 }
 
+static void (*g_tap)(int ch, const int16_t *pcm, uint32_t frames);
+void audio_set_tap(void (*fn)(int ch, const int16_t *pcm, uint32_t frames)) { g_tap = fn; }
+
 static void sink(int ch, const int16_t *pcm, uint32_t frames) {
     duck_update();
+    if (g_tap) g_tap(ch, pcm, frames);
     sdl_put(ch, pcm, frames);
     if (g_wav) {
 

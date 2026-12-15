@@ -17,4 +17,7 @@ const uint8_t *modelx_texture(uint32_t addr, int *w, int *h);
 
 void modelx_prim(uint32_t vaddr, uint32_t count, uint32_t vt, uint32_t iaddr, uint32_t tex);
 unsigned modelx_texture_gen(void);
+uint32_t modelx_texture_find(const char *name);
+int modelx_texture_read(const char *name, void *rgba, uint32_t cap, uint32_t *w, uint32_t *h);
+int modelx_texture_set(const char *name, const void *rgba, uint32_t w, uint32_t h);
 #endif

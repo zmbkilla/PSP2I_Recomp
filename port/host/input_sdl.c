@@ -42,6 +42,7 @@ static struct {
     void            (*CloseGamepad)(SDL_Gamepad *);
     bool            (*GamepadConnected)(SDL_Gamepad *);
     const char     *(*GetGamepadName)(SDL_Gamepad *);
+    int             (*GetGamepadType)(SDL_Gamepad *);
     bool            (*GetGamepadButton)(SDL_Gamepad *, int);
     int16_t         (*GetGamepadAxis)(SDL_Gamepad *, int);
     SDL_Joystick   *(*OpenJoystick)(SDL_JoystickID);
@@ -130,6 +131,7 @@ static int load(void) {
     GET(OpenGamepad, "SDL_OpenGamepad");   GET(CloseGamepad, "SDL_CloseGamepad");
     GET(GamepadConnected, "SDL_GamepadConnected");
     GET(GetGamepadName, "SDL_GetGamepadName");
+    *(FARPROC *)&S.GetGamepadType = GetProcAddress(g_dll, "SDL_GetGamepadType");
     GET(GetGamepadButton, "SDL_GetGamepadButton");
     GET(GetGamepadAxis, "SDL_GetGamepadAxis");
     GET(OpenJoystick, "SDL_OpenJoystick"); GET(CloseJoystick, "SDL_CloseJoystick");
@@ -350,3 +352,16 @@ int  input_sdl_poll(uint32_t *buttons, uint8_t *ax, uint8_t *ay) { *buttons = 0;
 uint32_t input_sdl_host_buttons(void) { return 0; }
 void input_sdl_right_stick(uint8_t *x, uint8_t *y) { *x = *y = 128; }
 #endif
+
+int input_sdl_controller(char *name, uint32_t cap) {
+    if (name && cap) name[0] = 0;
+    for (int i = 0; i < g_ndev; i++) {
+        device *d = &g_dev[i];
+        const char *n = d->pad ? S.GetGamepadName(d->pad) : S.GetJoystickName(d->joy);
+        if (name && cap) snprintf(name, cap, "%s", n ? n : "");
+        if (!d->pad || !S.GetGamepadType) return 5;
+        const int t = S.GetGamepadType(d->pad);
+        return t == 2 || t == 3 ? 2 : t >= 4 && t <= 6 ? 3 : t >= 7 && t <= 10 ? 4 : 5;
+    }
+    return 0;
+}

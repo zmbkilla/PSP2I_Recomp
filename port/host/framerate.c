@@ -97,6 +97,9 @@ static void hook_stepped_update(void (*original)(void)) {
     original();
 }
 
+static void (*g_log)(const char *fmt, ...);
+static int g_arrival_on = 1, g_sites_on = 1, g_period_on = 1;
+
 #define FN_HUD_SHOW 0x089EC5D4u
 static void hook_hud_show(void (*original)(void)) {
     const uint32_t obj = psp_cpu.r[4];
@@ -104,7 +107,6 @@ static void hook_hud_show(void (*original)(void)) {
     original();
 }
 
-static void (*g_log)(const char *fmt, ...);
 #define FN_SLOT_CALL 0x08AC1BD8u
 static int slot_code(uint32_t a) { return a >= 0x08804000u && a < 0x08E00000u && !(a & 3); }
 static int slot_data(uint32_t a) { return a >= 0x08800000u && a < 0x0A000000u && !(a & 3); }
@@ -331,7 +333,7 @@ static void whole_steps(void) {
 static void hook_period360(void (*original)(void)) {
     const uint32_t obj = psp_cpu.r[4];
     const float s = psp_read_f32(TIMING_STEP60);
-    if (!g_fps30_on || !obj || (s >= 1.0f && s == (float)(int)s)) { original(); return; }
+    if (!g_period_on || !obj || (s >= 1.0f && s == (float)(int)s)) { original(); return; }
     const uint32_t before = psp_read32(obj + 564);
     psp_write32(obj + 564, PERIOD_MARK);
     psp_write_f32(TIMING_STEP60, 1.0f);
@@ -347,7 +349,7 @@ static void pace_ticks(void) {
     if (g_step1 < 0) {
         const char *e = getenv("PSP2I_TICK_STEP1");
         g_step1 = e && e[0] == '1';
-        if (g_step1) fprintf(stderr, "framerate: research: the game's tick counters get single ticks (PSP2I_TICK_STEP1)\n");
+        if (g_step1) fprintf(stderr, "framerate: the game's tick counters get single ticks (PSP2I_TICK_STEP1)\n");
     }
     if (g_applied <= 30 || (g_applied <= 60 && !g_test_ticks)) {
         if (g_ticks_ours && g_applied > 0) {
@@ -500,6 +502,8 @@ void framerate_set(int fps) {
     g_pending = 1;
 }
 
+void framerate_reapply(void) { g_pending = 1; }
+
 int framerate_target(void) { return g_target; }
 
 int framerate_game_fps(void) { return g_asked ? (int)psp_read32(TIMING_FPS_INT) : 0; }
@@ -510,12 +514,18 @@ static uint32_t g_fps30_saved[6];
 
 void framerate_set_fps_fixes(int on) {
     g_fps30_on = on != 0;
-    psp_switch[3] = (uint8_t)g_fps30_on;
-    fprintf(stderr, "framerate: fps fixes %s\n", g_fps30_on ? "on (arrival checks at their 30 fps size)" : "off (the game's own)");
+    g_arrival_on = on == 1 || on == 3 || on == 5 || on == 6;
+    g_sites_on = on == 1 || on == 3 || on == 4 || on == 6;
+    g_period_on = on == 1 || on == 3 || on == 4 || on == 5;
+    psp_switch[3] = (uint8_t)(on != 0 && on != 3);
+    static const char *const NAMES[] = { "OFF", "ON", "MOTION ONLY", "TIMING ONLY", "NO ARRIVAL", "NO SITES", "NO PERIOD" };
+    const char *name = on >= 0 && on < 7 ? NAMES[on] : "ON";
+    fprintf(stderr, "framerate: fps fixes %s\n", name);
+    if (g_log) g_log("[fps] FPS FIXES %s", name);
 }
 int framerate_fps_fixes(void) { return g_fps30_on; }
 
-static int fps30_active(void) { return g_fps30_on && g_applied > 30; }
+static int fps30_active(void) { return g_arrival_on && g_applied > 30; }
 
 static int fps30_value(uint32_t addr, uint32_t *w) {
     float f;
@@ -563,7 +573,7 @@ void psp_fps30_end(void) {
 }
 
 float psp_site_read_f32(uint32_t site, uint32_t addr) {
-    if (g_fps30_on) switch (site) {
+    if (g_sites_on) switch (site) {
     case 0x08A8AF74u: return 0.0f;
     case 0x08D0884Cu: case 0x08D08A30u: return (float)g_whole4;
     case 0x08A350ECu: return (float)g_whole1;

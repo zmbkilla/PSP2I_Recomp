@@ -52,7 +52,7 @@
 #  define host_mkdir(p) mkdir(p, 0777)
 #endif
 
-#define PSP2I_BUILD_NAME "2026-12-07b (120: enemy speed -- 30 fps timing kept out of movement)"
+#define PSP2I_BUILD_NAME "2026-12-15i (GE thread: lists copied when queued, draws overlap the next frame)"
 #define USER_PARTITION_TOP 0x0A000000u
 #define SCREEN_W 480
 #define SCREEN_H 272
@@ -100,6 +100,7 @@ int  d3d11_present(uint32_t addr, uint32_t stride, int fmt, uint32_t *out, int w
 #endif
 #include "gl_ge.h"
 #include "modelx.h"
+#include "extram.h"
 static void exe_dir(char *out, size_t cap);
 static void fps_choose(int menu_fps);
 
@@ -116,10 +117,10 @@ static int g_load_models;
 static SRWLOCK g_pr_lock = SRWLOCK_INIT;
 static struct { uint32_t addr, stride; int fmt, w, h; } g_pr_req;
 static volatile int g_pr_queued, g_sh_queued;
-static uint32_t *g_pr_buf, *g_pr_pub, *g_sh_buf, *g_sh_work;
+static uint32_t *g_pr_buf, *g_pr_pub, *g_sh_buf, *g_sh_work, *g_sh_layer, *g_sh_layer_work;
 static int g_pr_result;
 static uint64_t g_pr_seq, g_pr_taken;
-static struct { int w, h, x, y, vw, vh, cw, ch; } g_sh_req;
+static struct { int w, h, x, y, vw, vh, cw, ch, scaled, fmt; uint32_t addr, stride; } g_sh_req;
 
 static void present_job(void *p) {
     (void)p;
@@ -158,19 +159,34 @@ static void show_job(void *p) {
     const int w = g_sh_req.w, h = g_sh_req.h;
     memcpy(g_sh_work, g_sh_buf, (size_t)w * (size_t)h * 4);
     const int x = g_sh_req.x, y = g_sh_req.y, vw = g_sh_req.vw, vh = g_sh_req.vh, cw = g_sh_req.cw, ch = g_sh_req.ch;
+    const int scaled = g_sh_req.scaled;
+    const uint32_t addr = g_sh_req.addr, stride = g_sh_req.stride;
+    const int fmt = g_sh_req.fmt;
+    if (scaled) memcpy(g_sh_layer_work, g_sh_layer, (size_t)w * (size_t)h * 4);
     g_sh_queued = 0;
     ReleaseSRWLockExclusive(&g_pr_lock);
+    if (scaled && addr && gl_ge_show_scaled(addr, stride, fmt, g_sh_layer_work, w, h, x, y, vw, vh, cw, ch)) {
+        gl_ge_frame_mark();
+        gl_platform_swap();
+        return;
+    }
     if (gl_blit_frame(g_sh_work, w, h, x, y, vw, vh, cw, ch) == 0) gl_platform_swap();
 }
 
-static void gl_show_mt(const uint32_t *px, int w, int h, int x, int y, int vw, int vh, int cw, int ch) {
+static void gl_show_mt(const uint32_t *px, int w, int h, int x, int y, int vw, int vh, int cw, int ch,
+                       const uint32_t *layer, uint32_t addr, uint32_t stride, int fmt) {
     if (!g_sh_buf) {
         g_sh_buf = (uint32_t *)calloc((size_t)w * h, 4);
         g_sh_work = (uint32_t *)calloc((size_t)w * h, 4);
-        if (!g_sh_buf || !g_sh_work) return;
+        g_sh_layer = (uint32_t *)calloc((size_t)w * h, 4);
+        g_sh_layer_work = (uint32_t *)calloc((size_t)w * h, 4);
+        if (!g_sh_buf || !g_sh_work || !g_sh_layer || !g_sh_layer_work) return;
     }
     AcquireSRWLockExclusive(&g_pr_lock);
     memcpy(g_sh_buf, px, (size_t)w * (size_t)h * 4);
+    g_sh_req.scaled = layer != NULL;
+    if (layer) memcpy(g_sh_layer, layer, (size_t)w * (size_t)h * 4);
+    g_sh_req.addr = addr; g_sh_req.stride = stride; g_sh_req.fmt = fmt;
     g_sh_req.w = w; g_sh_req.h = h; g_sh_req.x = x; g_sh_req.y = y;
     g_sh_req.vw = vw; g_sh_req.vh = vh; g_sh_req.cw = cw; g_sh_req.ch = ch;
     const int queue = !g_sh_queued;
@@ -342,6 +358,7 @@ static void draw_overlay_into(menu_image *im) {
         if (ra[0]) menu_text(&img, 4, SCREEN_H - 22, ra, 0xFFD040u);
     }
 #endif
+    plugins_compose(&img);
     menu_draw(&g_menu, &img, framerate_game_fps(), g_menu_key_name);
     jp_draw(&g_jp, &img);
     cp_draw(&g_cp, &img);
@@ -367,6 +384,7 @@ static void compose(void) {
 }
 
 static uint64_t g_quit_at;
+static int g_restart;
 #ifdef _WIN32
 static HWND g_wnd;
 static int g_alt_enter;
@@ -383,6 +401,7 @@ static uint32_t host_key(WPARAM vk) {
 
 static int g_swap_oc;
 static float g_rs_saved;
+static float g_rs_saved_y;
 static int g_rs_on = 1;
 static int g_deadzone_pct;
 static int g_mouse_cam;
@@ -812,28 +831,44 @@ static void window_open(int res) {
     else if (g_renderer != REN_GL) present_init(g_wnd);
 }
 
+static int window_show_now(void);
 static int window_show(void) {
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    const int r = window_show_now();
+    QueryPerformanceCounter(&b);
+    uint64_t draws = 0, uploads = 0;
+    if (g_gl_window) gl_ge_counts(&draws, &uploads);
+    plugins_perf_note((uint32_t)((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart), draws, uploads, psp_io_bytes_read());
+    return r;
+}
+
+static int window_show_now(void) {
     if (g_gl_window) {
         RECT rc;
         GetClientRect(g_wnd, &rc);
         if (rc.right <= 0 || rc.bottom <= 0) return 0;
         int x, y, w, h;
         present_fit(rc.right, rc.bottom, SCREEN_W, SCREEN_H, &x, &y, &w, &h);
-        if ((g_rscale != RS_NATIVE || gl_ge_interp()) && !psp_ge_threaded()) {
-
+        if (g_rscale != RS_NATIVE || gl_ge_interp()) {
             static uint32_t layer[SCREEN_W * SCREEN_H];
             memset(layer, 0, sizeof layer);
             menu_image li = { layer, SCREEN_W, SCREEN_H, 1 };
             draw_overlay_into(&li);
             uint32_t addr, stride, fmt;
             psp_display_get(&addr, &stride, &fmt);
+            if (psp_ge_threaded()) {
+                gl_show_mt(g_rgba, SCREEN_W, SCREEN_H, x, y, w, h, rc.right, rc.bottom, layer, addr, stride, (int)fmt);
+                return 0;
+            }
             if (addr && gl_ge_show_scaled(addr, stride, (int)fmt, layer, SCREEN_W, SCREEN_H, x, y, w, h, rc.right, rc.bottom)) {
                 gl_ge_frame_mark();
                 gl_platform_swap();
                 return 0;
             }
         }
-        if (psp_ge_threaded()) { gl_show_mt(g_rgba, SCREEN_W, SCREEN_H, x, y, w, h, rc.right, rc.bottom); return 0; }
+        if (psp_ge_threaded()) { gl_show_mt(g_rgba, SCREEN_W, SCREEN_H, x, y, w, h, rc.right, rc.bottom, NULL, 0, 0, 0); return 0; }
         if (gl_blit_frame(g_rgba, SCREEN_W, SCREEN_H, x, y, w, h, rc.right, rc.bottom) != 0) return -1;
         gl_ge_frame_mark();
         gl_platform_swap();
@@ -1017,7 +1052,7 @@ static void dump_ram_now(uint64_t vb) {
     for (int i = 0; i < g_nramdump; i++) {
         if (g_ramdump[i].at != vb) continue;
         FILE *f = fopen(g_ramdump[i].path, "wb");
-        if (f) { fwrite(psp_mem.ram, 1, PSP_RAM_SIZE, f); fclose(f); }
+        if (f) { fwrite(psp_mem.ram, 1, PSP_LOW_RAM_SIZE, f); fclose(f); }
         fprintf(stderr, "ram: dumped at vblank %llu -> %s\n", (unsigned long long)vb, g_ramdump[i].path);
     }
 }
@@ -1150,7 +1185,7 @@ static void apply_script(uint64_t vb) {
                     char path[600];
                     snprintf(path, sizeof path, "%s.ram_%llu.bin", press_file, (unsigned long long)vb);
                     FILE *f = fopen(path, "wb");
-                    if (f) { fwrite(psp_mem.ram, 1, PSP_RAM_SIZE, f); fclose(f); }
+                    if (f) { fwrite(psp_mem.ram, 1, PSP_LOW_RAM_SIZE, f); fclose(f); }
                     fprintf(stderr, "ram: dumped at vblank %llu -> %s\n", (unsigned long long)vb, path);
                     continue;
                 }
@@ -1193,6 +1228,8 @@ static void ctrl_commit(void) {
     bits = menu_filter_game(&g_menu, bits & ~PRESS_MENU);
     if (g_menu.open) ax = ay = 128;
     if (g_jp.open || g_cp.open) { bits = 0; ax = ay = 128; }
+    if (plugins_choice_open()) { bits = 0; ax = ay = 128; }
+    plugins_pad(&bits, &ax, &ay, NULL, NULL);
     if (!g_rep_on) rec_pad(bits, ax, ay);
     psp_ctrl_set(bits, ax, ay);
 }
@@ -1207,6 +1244,7 @@ static int  g_last_windowed = RES_DEFAULT;
 static int g_res_saved = RES_DEFAULT;
 static int g_ren_saved = REN_D3D11;
 static int g_rscale_saved = RS_NATIVE;
+static int g_ui_scale_saved = 100;
 static int g_fps_saved;
 static int g_vol_saved[VOL_N] = { VOL_STEPS, VOL_STEPS, VOL_STEPS };
 static int g_att_saved = ATT_DEFAULT;
@@ -1244,6 +1282,10 @@ static int display_load(void) {
     while (fgets(line, sizeof line, f)) {
         if (!strncmp(line, "resolution=", 11)) res = menu_res_parse(line + 11);
         else if (!strncmp(line, "renderer=", 9)) { const int r = menu_ren_parse(line + 9); if (r >= 0) g_ren_saved = r; }
+        else if (!strncmp(line, "ui_scale=", 9)) {
+            const int u = atoi(line + 9);
+            g_ui_scale_saved = u < UI_SCALE_MIN ? UI_SCALE_MIN : u > UI_SCALE_MAX ? UI_SCALE_MAX : (u + UI_SCALE_STEP / 2) / UI_SCALE_STEP * UI_SCALE_STEP;
+        }
         else if (!strncmp(line, "render_scale=", 13))
             g_rscale_saved = !strncmp(line + 13, "1080", 4) ? RS_1080P : !strncmp(line + 13, "720", 3) ? RS_720P : RS_NATIVE;
         else if (!strncmp(line, "frame_rate=", 11)) {
@@ -1263,6 +1305,7 @@ static int display_load(void) {
         else if (!strncmp(line, "openh264=", 9))       g_openh264 = strncmp(line + 9, "off", 3) != 0;
         else if (!strncmp(line, "swap_circle_cross=", 18)) g_swap_oc = !strncmp(line + 18, "on", 2);
         else if (!strncmp(line, "rs_speed=", 9))       g_rs_saved = (float)atof(line + 9);
+        else if (!strncmp(line, "rs_speed_y=", 11))    g_rs_saved_y = (float)atof(line + 11);
         else if (!strncmp(line, "right_stick=", 12))   g_rs_on = strncmp(line + 12, "off", 3) != 0;
         else if (!strncmp(line, "stick_deadzone=", 15)) g_deadzone_pct = atoi(line + 15);
         else if (!strncmp(line, "mouse_camera=", 13))  g_mouse_cam = !strncmp(line + 13, "on", 2);
@@ -1325,6 +1368,8 @@ static void display_save(int res) {
     fprintf(f, "renderer=%s\n", menu_ren_key(g_ren_saved));
     fprintf(f, "; render scale (OpenGL): native, 720p or 1080p -- the game drawn at that height, not the window (used from the next start)\n");
     fprintf(f, "render_scale=%s\n", g_rscale_saved == RS_1080P ? "1080p" : g_rscale_saved == RS_720P ? "720p" : "native");
+    fprintf(f, "; UI scale (OpenGL), percent 50..150: the game's 2D elements drawn smaller or larger, each kept at its nearest screen edge\n");
+    fprintf(f, "ui_scale=%d\n", g_ui_scale_saved);
     if (g_fps_saved) {
         fprintf(f, "; frame rate at start (menu FRAME RATE): 30, 60, 120 (the game at that rate; see interpolation=); --fps overrides\n");
         fprintf(f, "frame_rate=%s\n", g_fps_saved == 120 ? "120"
@@ -1349,8 +1394,8 @@ static void display_save(int res) {
     fprintf(f, "adhoc_name=%s\n", g_adhoc_name);
     fprintf(f, "; on = Circle and Cross exchanged (keys X/Z and controllers)\n");
     fprintf(f, "swap_circle_cross=%s\n", g_swap_oc ? "on" : "off");
-    fprintf(f, "; the right stick: on = it turns the camera, off = it does nothing; rs_speed 1.00..2.00\n");
-    fprintf(f, "right_stick=%s\nrs_speed=%.2f\n", g_rs_on ? "on" : "off", (double)menu_rs_speed(&g_menu));
+    fprintf(f, "; the right stick: on = it turns the camera, off = it does nothing; rs_speed (left/right) and rs_speed_y (up/down) 1.00..2.00\n");
+    fprintf(f, "right_stick=%s\nrs_speed=%.2f\nrs_speed_y=%.2f\n", g_rs_on ? "on" : "off", (double)menu_rs_speed(&g_menu), (double)menu_rs_speed_y(&g_menu));
     fprintf(f, "; controller sticks: dead zone in %% (0 = the game's own); the mouse turns the camera (on/off)\n");
     fprintf(f, "stick_deadzone=%d\nmouse_camera=%s\n", g_deadzone_pct, g_mouse_cam ? "on" : "off");
     fprintf(f, "; ad hoc offers the missions PSN mode has (on/off)\nadhoc_psn_missions=%s\n", g_psn_missions ? "on" : "off");
@@ -1470,6 +1515,10 @@ static void menu_step(void) {
 #endif
 
     const int fx = menu_update(&g_menu, held, latched);
+    {
+        static int was_open;
+        if (g_menu.open != was_open) { was_open = g_menu.open; plugins_menu_open(was_open); }
+    }
     if (fx & MFX_FPS_CHANGED) {
         fps_choose(g_menu.fps);
         rec_fps(g_menu.fps);
@@ -1499,6 +1548,12 @@ static void menu_step(void) {
         fprintf(stderr, "menu: volume master %d%%, music %d%%, effects %d%%; attenuation %s (effects %d, voice %d, music %d dB)\n",
                 g_vol_saved[VOL_MASTER] * 10, g_vol_saved[VOL_MUSIC] * 10, g_vol_saved[VOL_SFX] * 10,
                 g_att_saved == ATT_ON ? "on" : "off", g_att_db[ATT_EFFECTS], g_att_db[ATT_VOICE], g_att_db[ATT_MUSIC]);
+    }
+    if (fx & MFX_UI_SCALE) {
+        g_ui_scale_saved = g_menu.ui_scale;
+        gl_ge_set_ui_scale((float)g_menu.ui_scale / 100.0f);
+        if (!g_headless) display_save(g_res_saved);
+        fprintf(stderr, "menu: UI scale %d%% (saved)\n", g_menu.ui_scale);
     }
     if (fx & MFX_RENDER_SCALE) {
         g_rscale_saved = g_menu.render_scale;
@@ -1542,8 +1597,9 @@ static void menu_step(void) {
 #ifdef _WIN32
         if (g_wnd) ShowWindow(g_wnd, SW_HIDE);
 #endif
-        fprintf(stderr, "menu: quit game\n");
-        gamelog_note("exit: QUIT GAME from the engine menu");
+        g_restart = (fx & MFX_RESTART) != 0;
+        fprintf(stderr, "menu: %s game\n", g_restart ? "restart" : "quit");
+        gamelog_note(g_restart ? "exit: RESTART GAME from the engine menu" : "exit: QUIT GAME from the engine menu");
         psp_request_exit();
     }
     if (fx & MFX_VERTEX) {
@@ -1583,6 +1639,7 @@ static void menu_step(void) {
         if (!g_headless) display_save(g_res_saved);
         fprintf(stderr, "menu: ad hoc PSN missions %s (saved)\n", g_psn_missions ? "on" : "off");
     }
+    if (fx & MFX_PLUGIN_PAGE) plugins_settings_open(g_menu.plugin_settings);
     if (fx & MFX_PLUGINS) {
         const int k = g_menu.plugin_changed;
         plugins_enable(k, !plugins_enabled(k));
@@ -1606,8 +1663,9 @@ static void menu_step(void) {
 #endif
     if (fx & MFX_RS_SPEED) {
         camera_set_speed(menu_rs_speed(&g_menu));
+        camera_set_speed_y(menu_rs_speed_y(&g_menu));
         if (!g_headless) display_save(g_res_saved);
-        fprintf(stderr, "menu: right-stick sensitivity %.2fx\n", (double)menu_rs_speed(&g_menu));
+        fprintf(stderr, "menu: right-stick sensitivity x %.2fx, y %.2fx\n", (double)menu_rs_speed(&g_menu), (double)menu_rs_speed_y(&g_menu));
     }
     if (fx & (MFX_OPENED | MFX_CLOSED)) {
         fprintf(stderr, "menu: %s at vblank %llu\n", (fx & MFX_OPENED) ? "opened" : "closed",
@@ -1865,7 +1923,7 @@ static uint32_t g_find_value;
 static uint64_t g_find_vblank;
 static void find_word(void) {
     int n = 0;
-    for (uint32_t off = 0; off + 4 <= PSP_RAM_SIZE && n < 64; off += 4) {
+    for (uint32_t off = 0; off + 4 <= PSP_LOW_RAM_SIZE && n < 64; off += 4) {
         uint32_t w;
         memcpy(&w, psp_mem.ram + off, 4);
         if (w == g_find_value) {
@@ -1952,6 +2010,11 @@ static int ip_want_of(int menu_fps) { return g_interp && menu_fps >= 60 ? 1 : 0;
 static void fps_choose(int menu_fps) {
     g_ip_want = ip_want_of(menu_fps);
     framerate_set(game_fps_of(menu_fps));
+}
+
+static void movie_closed(void) {
+    fprintf(stderr, "movie: player closed; frame rate settings re-applied\n");
+    framerate_reapply();
 }
 
 static uint64_t g_ip_t0;
@@ -2851,6 +2914,33 @@ static DWORD WINAPI tee_thread(LPVOID arg) {
     }
     return 0;
 }
+static void restart_self(void) {
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
+    char pid[16];
+    snprintf(pid, sizeof pid, "%lu", (unsigned long)GetCurrentProcessId());
+    SetEnvironmentVariableA("PSP2I_RESTART_PID", pid);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    if (CreateProcessW(exe, GetCommandLineW(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static void wait_for_restarted_parent(void) {
+    char v[16];
+    const DWORD n = GetEnvironmentVariableA("PSP2I_RESTART_PID", v, sizeof v);
+    if (!n || n >= sizeof v) return;
+    SetEnvironmentVariableA("PSP2I_RESTART_PID", NULL);
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)strtoul(v, NULL, 10));
+    if (!h) return;
+    WaitForSingleObject(h, 15000);
+    CloseHandle(h);
+}
+
 static void stderr_to_log(const char *dir, const char *name) {
     char path[700];
     log_path(path, sizeof path, dir, name);
@@ -2904,7 +2994,8 @@ static int boot_guest(const char *eboot, const char *iso, const char *root, cons
     if (!psp_mem.ram) {
         if (psp_mem_init() != 0) { fprintf(stderr, "psp2i: psp_mem_init failed\n"); return 1; }
     } else {
-        memset(psp_mem.ram, 0, PSP_RAM_SIZE);
+        memset(psp_mem.ram, 0, PSP_LOW_RAM_SIZE);
+        if (extram_top() > PSP_GE_RAM_TOP) memset(psp_mem.ram + PSP_LOW_RAM_SIZE, 0, extram_top() - PSP_GE_RAM_TOP);
         memset(psp_mem.vram, 0, PSP_VRAM_SIZE);
         memset(psp_mem.scratch, 0, PSP_SCRATCH_SIZE);
     }
@@ -2955,6 +3046,7 @@ int main(int argc, char **argv) {
     const char *dump_path = NULL;
     exe_dir(dir, sizeof dir);
 #ifdef _WIN32
+    wait_for_restarted_parent();
     log_path(g_crash_path, sizeof g_crash_path, dir, "crash_log.txt");
 #endif
 #ifdef _WIN32
@@ -3203,6 +3295,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "renderer: %s\n", g_renderer == REN_GL ? "OpenGL" : g_renderer == REN_D3D11 ? "Direct3D 11" : "software");
     if (want_sdl == 1 || (want_sdl < 0 && !g_headless)) g_sdl_on = input_sdl_init() == 0;
     audio_init(want_audio == 1 || (want_audio < 0 && !g_headless));
+    audio_set_tap(plugins_audio_feed);
     atrac_at3_init(dir);
     {
         char kpath[1100], err[256];
@@ -3233,6 +3326,8 @@ int main(int argc, char **argv) {
     g_menu.renderer_now = g_renderer;
     if (g_renderer != REN_GL) g_rscale = RS_NATIVE;
     g_menu.render_scale = g_rscale_saved;
+    g_menu.ui_scale = g_ui_scale_saved;
+    gl_ge_set_ui_scale((float)g_ui_scale_saved / 100.0f);
     g_menu.render_scale_now = g_rscale;
     if (g_renderer != REN_GL) menu_hide(&g_menu, MENU_RENDER_SCALE);
     for (int k = 0; k < VOL_N; k++) g_menu.vol[k] = g_vol_saved[k];
@@ -3256,12 +3351,14 @@ int main(int argc, char **argv) {
     fps_meter_init(&g_fpsm);
     fps_meter_init(&g_shownm);
     framerate_init(game_fps_of(g_menu.fps));
+    psp_mpeg_set_end_hook(movie_closed);
     g_menu.interp = g_interp;
     g_menu.fps_fixes = g_fps_fixes;
     framerate_set_fps_fixes(g_fps_fixes);
     g_ip_want = ip_want_of(g_menu.fps);
     framerate_set_log(gamelog_note);
     menu_set_rs_speed(&g_menu, !rs_arg && g_rs_saved > 0.0f ? g_rs_saved : rs_speed);
+    menu_set_rs_speed_y(&g_menu, !rs_arg && g_rs_saved_y > 0.0f ? g_rs_saved_y : menu_rs_speed(&g_menu));
     g_menu.rs_on = g_rs_on;
     menu_set_deadzone_pct(&g_menu, g_deadzone_pct);
     g_menu.mouse_cam = g_mouse_cam;
@@ -3283,6 +3380,7 @@ int main(int argc, char **argv) {
 #endif
     framerate_set_tests(g_test_ticks, g_test_logic);
     camera_init(menu_rs_speed(&g_menu));
+    camera_set_speed_y(menu_rs_speed_y(&g_menu));
 
     gamelog_init(dir);
     psp_adhoc_set_link(adhoc_link_init(g_wnd, g_adhoc_addr, g_adhoc_port, g_adhoc_name, adhoc_chosen, gamelog_note));
@@ -3312,6 +3410,7 @@ int main(int argc, char **argv) {
         g_menu.plugin_n = plugins_count();
         g_menu.plugin_label = plugins_label;
         g_menu.plugin_enabled = plugins_enabled;
+        g_menu.plugin_has_settings = plugins_has_settings;
     }
     psp_sched_set_vblank_hook(on_vblank);
 
@@ -3356,6 +3455,7 @@ int main(int argc, char **argv) {
                    t_report - t_stop, t_devices - t_report, GetTickCount64() - t_devices);
 
     fflush(NULL);
+    if (g_restart) restart_self();
     if (g_close_at || g_quit_at) TerminateProcess(GetCurrentProcess(), (UINT)rc);
 #endif
     return rc;

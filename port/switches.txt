@@ -1,46 +1,16 @@
-# Instructions with a run-time alternative (allegrexrecomp emit --switches):
-#   ID  ADDRESS     ALTERNATIVE   # comment
-# The generated code runs the alternative while psp_switch[ID] is set (the host
-# sets it; see port/host/main.c). A branch's alternative may only be 0 (nop:
-# never taken while on); other alternatives must not transfer control.
-#
-# ---- 0: DRAW DISTANCE (engine menu; the community "Improved Draw Distance" cheat code) ----
-# The game's far distances are short (-600..-2000 by area type, -200 in one
-# scene): these make them -18048 / -3200 / -4000, widen a search radius from 20
-# to 320, take out two "too far: skip" tests and give each object a distance
-# limit of -1 (none). Off while the savedata utility runs (main.c), as the
-# cheat is reported to corrupt the UI when saving.
-0 0x0890D5C8 0xC44C144C   # lwc1 $f12, 20.0  -> lwc1 $f12, 320.0  (radius passed to 0x089040D8)
-0 0x089FF198 0x3C04C57A   # 0x089FF178 (far by zone id, cached): a0 = -4000.0f
-0 0x089FF1A4 0x44840000   #   f0 = -4000.0 instead of the cached value
-0 0x089FF228 0x3C03C68D   # 0x089FF210 (far by area type): v1 = -18048.0f
-0 0x089FF234 0xAFA30000   #   the default is -18048 instead of the table's -600..-2000
-0 0x089FF2D8 0x3C02C548   #   area 2 with the 0x08ED4FF8 flag: v0 = -3200.0f
-0 0x089FF2E0 0x44820000   #   f0 = -3200 instead of -200
-0 0x08A5474C 0x00000000   # 0x08A54640: bc1tl "beyond obj+480: skip" -> never skips
-0 0x08A55540 0x3C02BF80   # 0x08A5521C: v0 = -1.0f
-0 0x08A5554C 0xAE2201D8   #   obj+472 (its distance limit) = -1 instead of the data's
-0 0x08A7DF3C 0x00000000   # 0x08A7DC84: bc1t "distance > limit: skip" -> never skips
-#
-# ---- 1: free (item trading is the item_trading plugin now) ----
-#
-# ---- 2: BIG MAPS (debug Revised: on while Revised is on) ----
-# The map geometry builder 0x08A83060 cuts each vertex list into pieces of at
-# most 33 strip vertices (0x08A827A0) and keeps pieces and tree nodes in one
-# array with 15-bit links (scene walk 0x08D934E0): at most 32768 entries. A map
-# far bigger than the game's (Revised's Feldspar, ~24000 pieces) reaches it. On:
-# pieces of up to 1024 vertices (coarser culling, ~30x fewer entries).
-2 0x08A8287C 0x28A30400   # slti $v1, $a1, 33 -> slti $v1, $a1, 1024
-
-# ---- 3: FPS FIXES (GRAPHICS > FPS FIXES; framerate.c sets it with the menu switch) ----
-# Motion_StepOne / Motion_StepOne2 (motion player vtable 0x08E39790 slots +0x44 / +0xCC) advance an
-# animation by a constant 1.0 per call, once per frame: twice as fast at 60. The alternative passes
-# the game's 30/fps (timing block 0x08EDA564: 1.0 at 30, 0.5 at 60) instead.
-3 0x08A7DE10 0x3C0308EE   # lui $v1, 0x08E0 -> lui $v1, 0x08EE
-3 0x08A7DE1C 0xC46CA564   # lwc1 $f12, 1.0 -> lwc1 $f12, -23196($v1) (30/fps)
-3 0x08A7F4DC 0x3C0308EE   # the same in Motion_StepOne2
+0 0x0890D5C8 0xC44C144C
+0 0x089FF198 0x3C04C57A
+0 0x089FF1A4 0x44840000
+0 0x089FF228 0x3C03C68D
+0 0x089FF234 0xAFA30000
+0 0x089FF2D8 0x3C02C548
+0 0x089FF2E0 0x44820000
+0 0x08A5474C 0x00000000
+0 0x08A55540 0x3C02BF80
+0 0x08A5554C 0xAE2201D8
+0 0x08A7DF3C 0x00000000
+3 0x08A7DE10 0x3C0308EE
+3 0x08A7DE1C 0xC46CA564
+3 0x08A7F4DC 0x3C0308EE
 3 0x08A7F4E8 0xC46CA564
-# Char_MoveByTicks (roll / step): pos += speed * ticks moved only on the frames that got ticks (2 every 4th
-# frame at 120: 30 Hz jumps). With the site load (port/siteload.txt) giving 60/fps as a float, the
-# int-to-float conversion becomes a copy: the same distance, every frame.
-3 0x08A4C958 0x46000046   # cvt.s.w $f1, $f0 -> mov.s $f1, $f0
+3 0x08A4C958 0x46000046

@@ -13,6 +13,7 @@ int  gl_ge_present_direct(uint32_t addr, uint32_t stride, int fmt, int w, int h,
                           int x, int y, int vw, int vh, int cw, int ch);
 
 void gl_ge_set_render_rows(int rows);
+void gl_ge_set_ui_scale(float s);
 
 int  gl_ge_show_scaled(uint32_t addr, uint32_t stride, int fmt, const uint32_t *layer, int w, int h,
                        int x, int y, int vw, int vh, int cw, int ch);
@@ -36,5 +37,7 @@ void gl_platform_swap(void);
 void gl_platform_shot(const char *prefix, int frames);
 void gl_platform_release(void);
 int  gl_platform_bind(void);
+
+void gl_ge_counts(uint64_t *draws, uint64_t *uploads);
 
 #endif

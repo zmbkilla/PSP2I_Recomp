@@ -10,8 +10,19 @@ Source:  https://github.com/wasm-micro-runtime/wasm-micro-runtime
 Version: tag WAMR-2.4.6, commit 0fa421193212b3fb45c7f59ec53662cc2851fcc7
          (2026-11-17), downloaded 2026-12-03.
 
-Unmodified files, a subset of the release (only what the interpreter build
-needs): LICENSE, ATTRIBUTIONS.md, README.md, build-scripts/,
+Files changed for PSP2i (Apache 2.0 section 4(b)); every other file is
+unmodified:
+  - core/shared/platform/windows/win_file.c: file type falls back to
+    FileBasicInfo where FileAttributeTagInfo is not supported (exFAT);
+    get_handle_filepath returns a DOS path with a drive letter (VOLUME_NAME_DOS,
+    \\?\ prefix removed) so preopened folders work on any drive.
+  - core/iwasm/common/wasm_runtime_common.c: the "error while pre-opening
+    mapped directory" message names the mapped directory list.
+  - core/iwasm/interpreter/wasm_interp_fast.c: the switch-based dispatch
+    (compilers without computed goto, such as MSVC) also checks the
+    instruction limit.
+
+A subset of the release (only what the interpreter build needs): LICENSE, ATTRIBUTIONS.md, README.md, build-scripts/,
 core/config.h, core/version.h, core/version.h.in,
 core/iwasm/{common,include,interpreter}/, core/iwasm/libraries/libc-wasi/,
 core/iwasm/aot/*.h and core/iwasm/compilation/*.h (headers the common code

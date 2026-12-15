@@ -17,10 +17,10 @@ enum {
 
 #define MENU_PLUGIN_ROWS 12
 enum { MENU_GRAPHICS,
-       MENU_MASTER_VOL, MENU_MUSIC_VOL, MENU_SFX_VOL, MENU_ATTENUATION, MENU_FONT, MENU_CONTROLS, MENU_TESTS, MENU_EXTRACT_MODELS, MENU_LOAD_MODELS, MENU_MODS, MENU_PLUGINS, MENU_QUIT, MENU_CLOSE,
-       MENU_RS_ON, MENU_RS_SPEED, MENU_DEADZONE, MENU_MOUSE_CAM, MENU_KEYS, MENU_SWAP_OC, MENU_TOUCH_COLOR, MENU_TOUCH_ALPHA, MENU_CONTROLS_BACK,
+       MENU_MASTER_VOL, MENU_MUSIC_VOL, MENU_SFX_VOL, MENU_ATTENUATION, MENU_FONT, MENU_CONTROLS, MENU_TESTS, MENU_EXTRACT_MODELS, MENU_LOAD_MODELS, MENU_MODS, MENU_PLUGINS, MENU_PLUGIN_SETTINGS, MENU_RESTART, MENU_QUIT, MENU_CLOSE,
+       MENU_RS_ON, MENU_RS_SPEED, MENU_RS_SPEED_Y, MENU_DEADZONE, MENU_MOUSE_CAM, MENU_KEYS, MENU_SWAP_OC, MENU_TOUCH_COLOR, MENU_TOUCH_ALPHA, MENU_CONTROLS_BACK,
        MENU_TEST_TICKS, MENU_TEST_LOGIC, MENU_TESTS_BACK,
-       MENU_FRAME_RATE, MENU_FPS_FIXES, MENU_FPS_COUNTER, MENU_RESOLUTION, MENU_RENDER_SCALE, MENU_RENDERER, MENU_DRAW_DIST, MENU_VERTEX_WORK, MENU_INTERP,
+       MENU_FRAME_RATE, MENU_FPS_FIXES, MENU_FPS_COUNTER, MENU_RESOLUTION, MENU_RENDER_SCALE, MENU_UI_SCALE, MENU_RENDERER, MENU_DRAW_DIST, MENU_VERTEX_WORK, MENU_INTERP,
        MENU_GRAPHICS_BACK,
        MENU_PSN_MISSIONS, MENU_MODS_BACK,
        MENU_PLUGIN_FIRST, MENU_PLUGINS_BACK = MENU_PLUGIN_FIRST + MENU_PLUGIN_ROWS,
@@ -58,6 +58,9 @@ const char *menu_ren_key(int r);
 int  menu_ren_parse(const char *s);
 
 #define MENU_RS_STEPS 5
+#define UI_SCALE_MIN 50
+#define UI_SCALE_MAX 150
+#define UI_SCALE_STEP 10
 #define MENU_DZ_STEPS 7
 
 enum {
@@ -68,6 +71,8 @@ enum {
     MFX_SHOW_FPS    = 1 << 3,
     MFX_RS_SPEED    = 1 << 4,
     MFX_RES_CHANGED = 1 << 6,
+    MFX_RESTART     = 1 << 7,
+    MFX_UI_SCALE    = 1 << 8,
     MFX_RENDERER    = 1 << 9,
     MFX_AUDIO       = 1 << 10,
     MFX_FONT        = 1 << 12,
@@ -88,6 +93,7 @@ enum {
     MFX_PSN_MISSIONS = 1 << 27,
     MFX_KEYS_RESET  = 1 << 26,
     MFX_PLUGINS     = 1 << 29,
+    MFX_PLUGIN_PAGE = 1 << 11,
     MFX_INTERP      = 1 << 30,
 };
 
@@ -103,6 +109,7 @@ typedef struct {
     int      interp;
     int      show_fps;
     int      rs_step;
+    int      rs_step_y;
     int      rs_on;
     int      deadzone;
     int      mouse_cam;
@@ -112,6 +119,9 @@ typedef struct {
     const char *(*plugin_label)(int i);
     int      (*plugin_enabled)(int i);
     int      plugin_changed;
+    int      (*plugin_has_settings)(int i);
+    int      plugin_settings;
+    int      plugin_mode;
     int      key_wait;
     char     key_name[KB_N][16];
     int      draw_dist;
@@ -123,6 +133,7 @@ typedef struct {
     int      renderer_now;
     int      render_scale;
     int      render_scale_now;
+    int      ui_scale;
     int      vol[VOL_N];
     int      att;
     int      font;
@@ -147,9 +158,11 @@ void menu_hide_none(menu_state *m);
 int  menu_is_hidden(const menu_state *m, int item);
 
 float menu_rs_speed(const menu_state *m);
+float menu_rs_speed_y(const menu_state *m);
 int   menu_deadzone_pct(const menu_state *m);
 void  menu_set_deadzone_pct(menu_state *m, int pct);
 void  menu_set_rs_speed(menu_state *m, float speed);
+void  menu_set_rs_speed_y(menu_state *m, float speed);
 
 void  menu_key_done(menu_state *m);
 

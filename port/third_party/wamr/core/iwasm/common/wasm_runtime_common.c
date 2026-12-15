@@ -1,6 +1,8 @@
 /*
  * Copyright (C) 2019 Intel Corporation.  All rights reserved.
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ *
+ * Modified for PSP2i (see README_PSP2I.txt).
  */
 
 #include "bh_platform.h"
@@ -3872,7 +3874,7 @@ wasm_runtime_init_wasi(WASMModuleInstanceCommon *module_inst,
                 snprintf(error_buf, error_buf_size,
                          "error while pre-opening mapped directory %s: "
                          "insertion failed\n",
-                         dir_list[i]);
+                         map_dir_list[i]);
             if (mapping_copy != mapping_copy_buf)
                 wasm_runtime_free(mapping_copy);
             goto fail;

@@ -174,20 +174,20 @@ typedef struct {
 } snapshot;
 
 static void snap_alloc(snapshot *s) {
-    s->ram = (uint8_t *)malloc(PSP_RAM_SIZE);
+    s->ram = (uint8_t *)malloc(PSP_LOW_RAM_SIZE);
     s->vram = (uint8_t *)malloc(PSP_VRAM_SIZE);
     s->scratch = (uint8_t *)malloc(PSP_SCRATCH_SIZE);
 }
 static void snap_free(snapshot *s) { free(s->ram); free(s->vram); free(s->scratch); }
 static void snap_take(snapshot *s) {
     s->cpu = psp_cpu;
-    memcpy(s->ram, psp_mem.ram, PSP_RAM_SIZE);
+    memcpy(s->ram, psp_mem.ram, PSP_LOW_RAM_SIZE);
     memcpy(s->vram, psp_mem.vram, PSP_VRAM_SIZE);
     memcpy(s->scratch, psp_mem.scratch, PSP_SCRATCH_SIZE);
 }
 static void snap_restore(const snapshot *s) {
     psp_cpu = s->cpu;
-    memcpy(psp_mem.ram, s->ram, PSP_RAM_SIZE);
+    memcpy(psp_mem.ram, s->ram, PSP_LOW_RAM_SIZE);
     memcpy(psp_mem.vram, s->vram, PSP_VRAM_SIZE);
     memcpy(psp_mem.scratch, s->scratch, PSP_SCRATCH_SIZE);
 }
@@ -238,13 +238,13 @@ static void print_diff(const psp_cpu_state *a, const psp_cpu_state *b) {
 
 static void print_mem_diff(const uint8_t *a, const uint8_t *b) {
     int shown = 0;
-    for (uint32_t off = 0; off < PSP_RAM_SIZE && shown < 8; off += 4) {
+    for (uint32_t off = 0; off < PSP_LOW_RAM_SIZE && shown < 8; off += 4) {
         uint32_t x, y;
         memcpy(&x, a + off, 4);
         memcpy(&y, b + off, 4);
         if (x == y) continue;
         uint32_t end = off;
-        while (end < PSP_RAM_SIZE && memcmp(a + end, b + end, 4) != 0) end += 4;
+        while (end < PSP_LOW_RAM_SIZE && memcmp(a + end, b + end, 4) != 0) end += 4;
         fprintf(stderr, "    memory differs 0x%08X..0x%08X (first word interp 0x%08X, recompiled 0x%08X)\n",
                 PSP_RAM_BASE + off, PSP_RAM_BASE + end, x, y);
         off = end;
@@ -278,7 +278,7 @@ static int check_function(uint32_t addr, int verbose, uint64_t budget) {
     snap_take(&g_b);
 
     int regs_ok = same_regs(&g_a.cpu, &g_b.cpu);
-    int mem_ok = memcmp(g_a.ram, g_b.ram, PSP_RAM_SIZE) == 0;
+    int mem_ok = memcmp(g_a.ram, g_b.ram, PSP_LOW_RAM_SIZE) == 0;
     int rc = 0;
     if (regs_ok && mem_ok && li == lr) {
         if (verbose) fprintf(stderr, "  0x%08X: MATCH (%llu labels)\n", addr, (unsigned long long)li);
@@ -304,7 +304,7 @@ static int check_function(uint32_t addr, int verbose, uint64_t budget) {
             uint32_t pr = g_rc_stop_pc;
             snap_take(&g_b);
             int same = pi == pr && same_regs(&g_a.cpu, &g_b.cpu) &&
-                       memcmp(g_a.ram, g_b.ram, PSP_RAM_SIZE) == 0;
+                       memcmp(g_a.ram, g_b.ram, PSP_LOW_RAM_SIZE) == 0;
             if (same) lo = mid + 1; else hi = mid;
         }
         uint32_t prev = 0;
@@ -397,7 +397,7 @@ static void dump_hook(uint32_t addr) {
     if (done || addr != g_dump_addr) return;
     done = 1;
     FILE *f = fopen(g_dump_path, "wb");
-    if (f) { fwrite(psp_mem.ram, 1, PSP_RAM_SIZE, f); fclose(f); }
+    if (f) { fwrite(psp_mem.ram, 1, PSP_LOW_RAM_SIZE, f); fclose(f); }
     fprintf(stderr, "dump: RAM at entry to 0x%08X written to %s\n", addr, g_dump_path);
     for (int i = 1; i < 32; i++)
         fprintf(stderr, "  %-4s 0x%08X%s", psp_reg_names[i], psp_cpu.r[i], i % 4 == 0 ? "\n" : "");
@@ -441,7 +441,7 @@ void args_arm(uint32_t addr, uint64_t flip) {
 static char g_bad_dump_path[512];
 static void bad_dump_hook(uint32_t addr) {
     FILE *f = fopen(g_bad_dump_path, "wb");
-    if (f) { fwrite(psp_mem.ram, 1, PSP_RAM_SIZE, f); fclose(f); }
+    if (f) { fwrite(psp_mem.ram, 1, PSP_LOW_RAM_SIZE, f); fclose(f); }
     fprintf(stderr, "dump: RAM at first bad access (0x%08X) written to %s\n", addr, g_bad_dump_path);
 }
 
