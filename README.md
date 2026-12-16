@@ -24,7 +24,7 @@ This project is based on the output of the PSP recompilation toolchain and ongoi
 
 Current capabilities include:
 
-* Native Windows, Android, Mac Os executable
+* Native Windows, Android, Mac Os and Linux (experimental) executable
 * Direct3D 11 rendering
 * OpenGL rendering
 * Render scale, resolution, fullscreen and UI scale options
@@ -49,7 +49,7 @@ Current capabilities include:
 * PSN-only missions playable in Adhoc
 * Restart game from the menu
 * plugin system using web assembly: one `.wasm` file for every platform, loaded and reloaded while the game runs, with its own settings page in the menu
-* Setup scripts that download the tools and build the game from your own ISO (published as a release for each commit)
+* Setup scripts that download the tools and build the game from your own ISO: Windows and Android with `setup_recomp.bat`, Mac, Linux and Android with `setup_recomp.sh`. Downloaded tools stay in one folder and can be deleted at the end (published as a release for each commit)
 
 > This project is actively being developed. Capabilities and compatibility may change as development progresses.
 

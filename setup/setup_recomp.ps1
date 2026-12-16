@@ -7,6 +7,8 @@ param(
     [string]$Branch = "",
     [switch]$NonInteractive,
     [switch]$AcceptMsvcLicense,
+    [switch]$AcceptAndroidLicense,
+    [int]$Jobs = 2,
     [switch]$CleanBuild,
     [switch]$DeleteTools
 )
@@ -14,7 +16,9 @@ param(
 $ErrorActionPreference = "Stop"
 $NeedGB = 3      # sources + build trees + the game, with room to spare
 $NeedGBMsvc = 4  # the portable compiler and SDK, with their downloads while unpacking
+$NeedGBAndroid = 6
 $Agent = "psp2i-recomp-setup"
+$NdkVer = "27.0.12077973"
 
 $Total = 11
 function Emit($kind, $text) { [Console]::Out.WriteLine("PSP2I $kind $text"); [Console]::Out.Flush() }
@@ -93,16 +97,18 @@ Say "Disc image: $Iso"
 Step 3 "target" "Which version to build"
 if (-not $Target -and -not $NonInteractive) {
     Say "1 = Windows (built on this PC)"
-    Say "2 = Mac (built on a Mac, with setup_recomp.sh)"
-    Say "3 = Android (not available from the setup yet)"
-    $Target = switch ((Read-Host "Version to build [1]").Trim()) { "2" { "mac" } "3" { "android" } default { "windows" } }
+    Say "2 = Android (an .apk, built on this PC)"
+    Say "3 = Mac (built on a Mac, with setup_recomp.sh)"
+    Say "4 = Linux (built on Linux, with setup_recomp.sh)"
+    $Target = switch ((Read-Host "Version to build [1]").Trim()) { "2" { "android" } "3" { "mac" } "4" { "linux" } default { "windows" } }
 }
-if (-not $Target) { Fail "no version given: -Target windows, mac or android." }
+if (-not $Target) { Fail "no version given: -Target windows, android, mac or linux." }
 $Target = $Target.ToLowerInvariant()
-if ($Target -notin @("windows", "mac", "android")) { Fail "unknown version '$Target': windows, mac or android." }
+if ($Target -notin @("windows", "android", "mac", "linux")) { Fail "unknown version '$Target': windows, android, mac or linux." }
 Emit "TARGET" $Target
 if ($Target -eq "mac") { Fail "the Mac version is built on a Mac: run setup/setup_recomp.sh there (Apple's tools only run on macOS)." }
-if ($Target -eq "android") { Fail "the Android version is not available from the setup yet." }
+if ($Target -eq "linux") { Fail "the Linux version is built on Linux: run setup/setup_recomp.sh there." }
+if ($Target -eq "android" -and $Jobs -lt 1) { Fail "-Jobs must be 1 or more." }
 
 Step 4 "folder" "Where to set it up"
 if (-not $Dest) {
@@ -117,6 +123,7 @@ $work = Join-Path $Dest "work"
 $tools = Join-Path $Dest "tools"
 $manifest = Join-Path $tools "downloaded.txt"     # the folders this setup downloaded (for the clean-up)
 New-Item -ItemType Directory -Force $work, $tools | Out-Null
+if ($Target -eq "android") { $NeedGB += $NeedGBAndroid }
 $free = FreeGB $Dest
 Say ("Free space on {0}: {1:N1} GB (about {2} GB needed, {3} GB more if the compiler is downloaded)" -f [System.IO.Path]::GetPathRoot($Dest), $free, $NeedGB, $NeedGBMsvc)
 if ($free -lt $NeedGB) { Fail ("not enough free space: {0:N1} GB free, about {1} GB needed." -f $free, $NeedGB) }
@@ -341,6 +348,82 @@ else {
     Tool "cmake" "installed" $cmake
 }
 
+if ($Target -eq "android") {
+    $jdk = Join-Path $tools "jdk17"
+    if (Test-Path "$jdk\bin\java.exe") { Tool "jdk17" "found" $jdk }
+    else {
+        Tool "jdk17" "downloading" $jdk
+        Download "https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse" "$tools\jdk17.zip"
+        Unzip "$tools\jdk17.zip" $jdk
+        if (-not (Test-Path "$jdk\bin\java.exe")) { Fail "the JDK did not unpack as expected." }
+        Remember "folder $jdk"
+        Tool "jdk17" "installed" $jdk
+    }
+    $env:JAVA_HOME = $jdk
+
+    $py = $null
+    foreach ($n in @("python", "py")) {
+        $c = Get-Command $n -ErrorAction SilentlyContinue
+        if ($c -and $c.Source -notlike "*\WindowsApps\*") {
+            & $c.Source -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" 2>$null
+            if ($LASTEXITCODE -eq 0) { $py = $c.Source; break }
+        }
+    }
+    if ($py) { Tool "python" "found" $py }
+    elseif (Test-Path "$tools\python\python.exe") { Tool "python" "found" "$tools\python"; $env:PATH = "$tools\python;$env:PATH" }
+    else {
+        Tool "python" "downloading" "$tools\python"
+        Download "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip" "$tools\python.zip"
+        Unzip "$tools\python.zip" "$tools\python"
+        if (-not (Test-Path "$tools\python\python.exe")) { Fail "Python did not unpack as expected." }
+        Remember "folder $tools\python"
+        $env:PATH = "$tools\python;$env:PATH"
+        Tool "python" "installed" "$tools\python"
+    }
+
+    $sdk = Join-Path $tools "android-sdk"
+    $sdkm = "$sdk\cmdline-tools\latest\bin\sdkmanager.bat"
+    if (Test-Path $sdkm) { Tool "android-cmdline-tools" "found" $sdk }
+    else {
+        Tool "android-cmdline-tools" "downloading" $sdk
+        $old = $ProgressPreference; $ProgressPreference = "SilentlyContinue"
+        try { [xml]$repo = (Invoke-WebRequest -Uri "https://dl.google.com/android/repository/repository2-3.xml" -UseBasicParsing -Headers @{ "User-Agent" = $Agent }).Content }
+        finally { $ProgressPreference = $old }
+        $url = $null
+        foreach ($p in $repo.SelectNodes("//*[local-name()='remotePackage'][@path='cmdline-tools;latest']")) {
+            foreach ($a in $p.SelectNodes(".//*[local-name()='archive']")) {
+                $os = $a.SelectSingleNode(".//*[local-name()='host-os']")
+                $u = $a.SelectSingleNode(".//*[local-name()='url']")
+                if ($os -and $u -and $os.InnerText -eq "windows") { $url = "https://dl.google.com/android/repository/" + $u.InnerText; break }
+            }
+        }
+        if (-not $url) { Fail "could not find Google's Android command-line tools for Windows." }
+        New-Item -ItemType Directory -Force "$sdk\cmdline-tools" | Out-Null
+        Download $url "$tools\cmdline-tools.zip"
+        Unzip "$tools\cmdline-tools.zip" "$sdk\cmdline-tools\latest"
+        if (-not (Test-Path $sdkm)) { Fail "the Android command-line tools did not unpack as expected." }
+        Remember "folder $sdk"
+        Tool "android-cmdline-tools" "installed" $sdk
+    }
+    $env:ANDROID_HOME = $sdk; $env:ANDROID_SDK_ROOT = $sdk
+    $env:ANDROID_USER_HOME = Join-Path $tools "android-user"; $env:GRADLE_USER_HOME = Join-Path $tools "gradle"
+    Remember "folder $env:ANDROID_USER_HOME"; Remember "folder $env:GRADLE_USER_HOME"
+    $sdkPkgs = @("platforms;android-35", "build-tools;34.0.0", "ndk;$NdkVer", "cmake;3.22.1")
+    $missing = @($sdkPkgs | Where-Object { -not (Test-Path (Join-Path $sdk ($_ -replace ';', '\'))) })
+    if (-not $missing.Count) { Tool "android-sdk" "found" $sdk }
+    else {
+        Say "Google's Android SDK packages ($($sdkPkgs -join ', ')) need their licences accepted."
+        Say "Read them with: `"$sdkm`" --sdk_root=`"$sdk`" --licenses"
+        if (-not (Ask "android-license" "Accept the Android SDK licences and download the packages (about 3 GB, into $sdk)?" $AcceptAndroidLicense)) {
+            Fail "the Android SDK licences were not accepted."
+        }
+        (@("y") * 50) | & $sdkm "--sdk_root=$sdk" --licenses | Out-Null
+        Tool "android-sdk" "installing" $sdk
+        Run $sdkm (@("--sdk_root=$sdk") + $sdkPkgs) "Installing the Android SDK packages"
+        Tool "android-sdk" "installed" $sdk
+    }
+}
+
 function Fwd($p) { return $p -replace '\\', '/' }
 if ($msvc) {
     $genName = "Ninja Multi-Config"
@@ -424,21 +507,46 @@ try {
     Run $recomp @("emit", $eboot.FullName, "gen", "recomp", "--hooks", "hooks.txt", "--fixes", "fixes.txt", "--switches", "switches.txt", "--fps30", "fps30.txt") "Generating the code"
 } finally { Pop-Location }
 
-Step 10 "compile" "Compiling the game (this takes a while)"
-$game = Join-Path $Dest "Game"
-FreshIfOtherGenerator "$port\build-prod"
-Run $cmake (@("-S", $port, "-B", "$port\build-prod", "-DPSP2I_PROD=ON", "-DPSP2I_PROD_DIR=$game") + $gen) "Configuring the game"
-Run $cmake @("--build", "$port\build-prod", "--config", "Release", "--parallel", "--target", "psp2i") "Compiling the game"
-if (-not (Test-Path (Join-Path $game "psp2i.exe"))) { Fail "the build finished but $game\psp2i.exe is missing." }
-Copy-Item $eboot.FullName (Join-Path $game "EBOOT.BIN") -Force
-New-Item -ItemType Directory -Force (Join-Path $game "GameData") | Out-Null
+if ($Target -eq "android") {
+    Step 10 "compile" "Building the APK (this takes a while)"
+    $game = Join-Path $Dest "Android"
+    $andr = Join-Path $port "android"
+    Set-Content -LiteralPath "$andr\local.properties" -Value ("sdk.dir=" + $sdk.Replace('\', '\\')) -Encoding ASCII
+    Push-Location $andr
+    try { Run "$andr\gradlew.bat" @("assembleRelease", "--no-daemon", "-Ppsp2iJobs=$Jobs") "Building the APK" }
+    finally { Pop-Location }
+    $apk = "$andr\app\build\outputs\apk\release\app-release.apk"
+    if (-not (Test-Path $apk)) { Fail "the build finished but $apk is missing." }
+    $lic = Join-Path $game "licenses"
+    New-Item -ItemType Directory -Force $lic | Out-Null
+    Copy-Item $apk (Join-Path $game "psp2i-android.apk") -Force
+    $licFiles = @{ "$src\LICENSE" = "PSP2I_Recomp-LICENSE.txt"; "$rc\LICENSE" = "psprecomp-LICENSE.txt"; "$rc\THIRD_PARTY.txt" = "psprecomp-THIRD_PARTY.txt";
+                   "$andr\deps\SDL\LICENSE.txt" = "SDL3-LICENSE.txt"; "$src\psp2i_atrac\COPYING.LGPLv2.1" = "psp2i_atrac-COPYING.LGPLv2.1" }
+    foreach ($f in $licFiles.Keys) { if (Test-Path $f) { Copy-Item $f (Join-Path $lic $licFiles[$f]) -Force } }
+} else {
+    Step 10 "compile" "Compiling the game (this takes a while)"
+    $game = Join-Path $Dest "Game"
+    FreshIfOtherGenerator "$port\build-prod"
+    Run $cmake (@("-S", $port, "-B", "$port\build-prod", "-DPSP2I_PROD=ON", "-DPSP2I_PROD_DIR=$game") + $gen) "Configuring the game"
+    Run $cmake @("--build", "$port\build-prod", "--config", "Release", "--parallel", "--target", "psp2i") "Compiling the game"
+    if (-not (Test-Path (Join-Path $game "psp2i.exe"))) { Fail "the build finished but $game\psp2i.exe is missing." }
+    Copy-Item $eboot.FullName (Join-Path $game "EBOOT.BIN") -Force
+    New-Item -ItemType Directory -Force (Join-Path $game "GameData") | Out-Null
+}
 
 Step 11 "done" "Done"
-Say "The game is in: $game"
-Say "To play: put your .iso in $game (or in $game\GameData), then start psp2i.exe."
-Say "(The setup does not copy the ISO, to save disk space.)"
+if ($Target -eq "android") {
+    Say "The APK is in: $game\psp2i-android.apk"
+    Say "Install it on an arm64 Android 7.0+ device; on first start it asks for your .iso and your GameData folder."
+    Say "It contains your game's code: keep it to yourself."
+} else {
+    Say "The game is in: $game"
+    Say "To play: put your .iso in $game (or in $game\GameData), then start psp2i.exe."
+    Say "(The setup does not copy the ISO, to save disk space.)"
+}
 if (Ask "clean-build" "Delete the build files (about 1 GB)? The game stays; a later update rebuilds them." $CleanBuild) {
-    Remove-Item -Recurse -Force "$port\build-prod", "$rc\build", "$port\gen" -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force "$port\build-prod", "$rc\build", "$port\gen", "$port\android\app\build", "$port\android\app\.cxx",
+        "$port\android\build", "$port\android\.gradle", "$port\android\deps" -ErrorAction SilentlyContinue
     Say "Build files deleted."
 }
 $folders = Remembered "folder "
