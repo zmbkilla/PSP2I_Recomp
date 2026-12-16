@@ -58,6 +58,7 @@ Current capabilities include:
 
 PSP2I is not planned to support:
 
+* Infrastructure: requires porting over ppsspp code which is GPL licensed. May require a separate plugin which recomp currently supports
 
 
 ## Issues
