@@ -420,6 +420,7 @@ PY
 say "EBOOT OK: Phantasy Star Portable 2 Infinity (NPJH50332)."
 
 emit_gen() {
+    mkdir -p "$SRC/port/gen" || fail "cannot create $SRC/port/gen."
     (cd "$SRC/port" && "$RECOMP" emit "$EBOOT" gen recomp --hooks hooks.txt --fixes fixes.txt --switches switches.txt --fps30 fps30.txt) ||
         fail "generating the code failed."
 }

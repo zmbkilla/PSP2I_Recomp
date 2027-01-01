@@ -428,7 +428,8 @@ function Fwd($p) { return $p -replace '\\', '/' }
 if ($msvc) {
     $genName = "Ninja Multi-Config"
     $gen = @("-G", $genName, "-DCMAKE_MAKE_PROGRAM=$(Fwd $ninja)", "-DCMAKE_C_COMPILER=$(Fwd $msvc.cl)",
-             "-DCMAKE_CXX_COMPILER=$(Fwd $msvc.cl)", "-DCMAKE_RC_COMPILER=$(Fwd $msvc.rc)", "-DCMAKE_MT=$(Fwd $msvc.mt)")
+             "-DCMAKE_CXX_COMPILER=$(Fwd $msvc.cl)", "-DCMAKE_RC_COMPILER=$(Fwd $msvc.rc)", "-DCMAKE_MT=$(Fwd $msvc.mt)",
+             "-DCMAKE_CONFIGURATION_TYPES=Release", "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release")
 } else {
     $genName = "Visual Studio 17 2022"
     $gen = @("-G", $genName, "-A", "x64")
@@ -502,6 +503,7 @@ Say "EBOOT OK: Phantasy Star Portable 2 Infinity (NPJH50332)."
 
 Step 9 "generate" "Generating the game's C code from your EBOOT"
 $port = Join-Path $src "port"
+New-Item -ItemType Directory -Force (Join-Path $port "gen") | Out-Null
 Push-Location $port
 try {
     Run $recomp @("emit", $eboot.FullName, "gen", "recomp", "--hooks", "hooks.txt", "--fixes", "fixes.txt", "--switches", "switches.txt", "--fps30", "fps30.txt") "Generating the code"
