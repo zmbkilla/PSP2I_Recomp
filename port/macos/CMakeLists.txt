@@ -6,7 +6,7 @@ set(PORT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 find_package(SDL3 CONFIG REQUIRED)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_subdirectory(${PORT}/../psprecomp psprecomp EXCLUDE_FROM_ALL)
-add_subdirectory(${PORT}/atrac_dll atrac_dll)
+add_subdirectory(${PORT}/../psp2i_atrac atrac_dll)
 if(NOT EXISTS ${PORT}/gen/recomp_funcs.c)
     message(FATAL_ERROR "Generate port/gen from EBOOT.BIN with allegrexrecomp first")
 endif()
@@ -19,15 +19,20 @@ endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PORT}/gen/recomp_funcs.c)
 file(GLOB GEN_PARTS ${SPLIT_DIR}/recomp_part_*.c)
 set_source_files_properties(${GEN_PARTS} PROPERTIES COMPILE_OPTIONS "-O1;-g0")
-add_executable(psp2i ${PORT}/host/sdl_main.c ${PORT}/host/gl_ge.c ${PORT}/host/postfx.c
+add_executable(psp2i ${PORT}/host/sdl_main.c ${PORT}/host/gl_ge.c ${PORT}/host/menu.c
     ${PORT}/host/gl_load.c ${PORT}/host/atrac_at3.c ${PORT}/host/camera.c
     ${PORT}/host/framerate.c ${GEN_PARTS} ${PORT}/gen/recomp_imports.c)
 target_include_directories(psp2i PRIVATE ${PORT}/host ${PORT}/gen ${SPLIT_DIR})
 target_link_libraries(psp2i PRIVATE psprecomp SDL3::SDL3)
 if(TARGET psp2i_atrac)
     add_dependencies(psp2i psp2i_atrac)
-    add_custom_command(TARGET psp2i POST_BUILD COMMAND ${CMAKE_COMMAND} -E
-        copy_if_different $<TARGET_FILE:psp2i_atrac> $<TARGET_FILE_DIR:psp2i>)
+    if(TARGET psp2i_atrac_source)
+        add_dependencies(psp2i psp2i_atrac_source)
+    endif()
+    add_custom_command(TARGET psp2i POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:psp2i_atrac> $<TARGET_FILE_DIR:psp2i>
+        COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:psp2i>/licenses
+        COMMAND ${CMAKE_COMMAND} -E copy_directory $<TARGET_FILE_DIR:psp2i_atrac>/licenses $<TARGET_FILE_DIR:psp2i>/licenses)
 endif()
 
 option(PSP2I_LIBAV "Decode movie video with FFmpeg" ON)

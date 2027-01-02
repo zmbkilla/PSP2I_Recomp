@@ -506,7 +506,9 @@ $port = Join-Path $src "port"
 New-Item -ItemType Directory -Force (Join-Path $port "gen") | Out-Null
 Push-Location $port
 try {
-    Run $recomp @("emit", $eboot.FullName, "gen", "recomp", "--hooks", "hooks.txt", "--fixes", "fixes.txt", "--switches", "switches.txt", "--fps30", "fps30.txt") "Generating the code"
+    $emitArgs = @("emit", $eboot.FullName, "gen", "recomp", "--hooks", "hooks.txt", "--fixes", "fixes.txt", "--switches", "switches.txt", "--fps30", "fps30.txt", "--siteload", "siteload.txt")
+    if ($Target -eq "windows") { $emitArgs += "--hook-all" }
+    Run $recomp $emitArgs "Generating the code"
 } finally { Pop-Location }
 
 if ($Target -eq "android") {

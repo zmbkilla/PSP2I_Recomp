@@ -208,11 +208,11 @@ linux_packages() {
         zypper) base="gcc gcc-c++ make git python3 pkg-config curl"
              sdl="libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXfixes-devel libXi-devel libXss-devel libXtst-devel libxkbcommon-devel libdrm-devel libgbm-devel Mesa-libGL-devel Mesa-libGLESv2-devel Mesa-libEGL-devel dbus-1-devel ibus-devel systemd-devel alsa-devel libpulse-devel pipewire-devel wayland-devel wayland-protocols-devel libdecor-devel" ;;
     esac
-    if [ "$TARGET" = linux ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists sdl3 2>/dev/null; then SDL_SYSTEM=1; fi
     if [ "$TARGET" = linux ] && [ "$SDL_SYSTEM" = 0 ]; then echo "$base $sdl"; else echo "$base"; fi
 }
 
 if [ "$OS" = Linux ]; then
+    if [ "$TARGET" = linux ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists sdl3 2>/dev/null; then SDL_SYSTEM=1; fi
     if [ -z "$PM" ]; then
         warn "No known package manager (apt, dnf, pacman, zypper): the setup cannot check the system packages."
         warn "It needs a C/C++ compiler, git, python3, pkg-config and curl$([ "$TARGET" = linux ] && echo ", plus SDL3's X11/Wayland/audio development files")."
@@ -385,7 +385,8 @@ fi
 
 step 7 recompiler "Building the recompiler"
 run "Getting the submodules" git -C "$SRC" submodule update --init --recursive
-run "Configuring the recompiler" cmake -S "$SRC/psprecomp" -B "$SRC/psprecomp/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+RFLAGS=(); [ "$OS" = Linux ] && RFLAGS=("-DCMAKE_C_FLAGS=-pthread" "-DCMAKE_EXE_LINKER_FLAGS=-pthread")
+run "Configuring the recompiler" cmake -S "$SRC/psprecomp" -B "$SRC/psprecomp/build" -G Ninja -DCMAKE_BUILD_TYPE=Release ${RFLAGS[@]+"${RFLAGS[@]}"}
 run "Building the recompiler" cmake --build "$SRC/psprecomp/build" --target allegrexrecomp -j "$JOBS"
 RECOMP="$SRC/psprecomp/build/tools/allegrexrecomp/allegrexrecomp"
 [ -x "$RECOMP" ] || fail "the recompiler was not built ($RECOMP)."
@@ -421,7 +422,7 @@ say "EBOOT OK: Phantasy Star Portable 2 Infinity (NPJH50332)."
 
 emit_gen() {
     mkdir -p "$SRC/port/gen" || fail "cannot create $SRC/port/gen."
-    (cd "$SRC/port" && "$RECOMP" emit "$EBOOT" gen recomp --hooks hooks.txt --fixes fixes.txt --switches switches.txt --fps30 fps30.txt) ||
+    (cd "$SRC/port" && "$RECOMP" emit "$EBOOT" gen recomp --hooks hooks.txt --fixes fixes.txt --switches switches.txt --fps30 fps30.txt --siteload siteload.txt) ||
         fail "generating the code failed."
 }
 copy_licenses() {
@@ -439,6 +440,8 @@ if [ "$TARGET" = mac ]; then
     mkdir -p "$GAME/GameData"
     cp "$SRC/port/build-macos/psp2i" "$GAME/"
     cp "$SRC/port/build-macos/"*.dylib "$GAME/" 2>/dev/null || true
+    mkdir -p "$GAME/licenses"
+    cp -R "$SRC/port/build-macos/licenses/." "$GAME/licenses/" 2>/dev/null || true
     cp "$EBOOT" "$GAME/EBOOT.BIN"
     copy_licenses "$GAME/licenses"
     cat > "$GAME/Launch-PSP2i.command" <<'SH'
